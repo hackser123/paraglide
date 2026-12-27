@@ -96,7 +96,7 @@ For good accuracy, turn on **Settings > Privacy & security > Speech > Online spe
 
 - While it works, screenshots of your screen go to Claude, or to OpenAI if you picked ChatGPT. Close anything private first.
 - The model needs seconds to think about each new screenshot. For anything that moves or is timed, it tells Paraglide what to watch for, and Paraglide reacts by itself, in about a tenth of a second in tests. It watches for colours and for changes, so it can miss things that need reading or understanding.
-- During longer jobs it can keep looking at the screen while its steps run, and change course halfway. Deciding on a new plan still takes the model a second or more. This sends more screenshots, so it uses up more of your plan.
+- While it holds a key or does anything else that takes longer than 1.5 seconds, the model keeps looking and thinking, and can drop that and do something else. Deciding on a new plan still takes the model a second or more. This sends more screenshots, so it uses up more of your plan.
 - It cannot control apps that run as administrator.
 - After an update, the first start can take up to half a minute while a virus scanner checks the new file.
 - It is for your own use. Anthropic does not allow offering Claude plan sign-in to other people through your own app.

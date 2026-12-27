@@ -676,6 +676,7 @@ mod tests {
         let app = App::default();
         let port = crate::tools::serve(app.clone(), "t".into()).unwrap();
         let j = job(&app, port, &std::env::var("PARAGLIDE_MODEL").unwrap_or_default());
+        app.lock().no_stops = std::env::var("PARAGLIDE_TASK").is_ok(); // nobody is there to answer
         let started = std::time::Instant::now();
         let task = "In the window called Reaction test, red squares pop up one at a time. Click each one as fast as possible, 10 in total. Then say done.";
         j.chatgpt(&std::env::var("PARAGLIDE_TASK").unwrap_or(task.into())).unwrap();

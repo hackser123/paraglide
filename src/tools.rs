@@ -27,7 +27,11 @@ struct Hands {
     job: Option<Job>,
     /// Set for the background itself: how it is told to end, and the turn it belongs to.
     leash: Option<(Arc<AtomicBool>, u64)>,
+    /// What it is doing at this moment, and since when.
+    now: Now,
 }
+
+type Now = Arc<Mutex<Option<(String, Instant)>>>;
 
 impl Hands {
     fn over(&self, app: &App) -> bool {
@@ -42,6 +46,26 @@ struct Job {
     news: Arc<Mutex<Vec<String>>>,
     thread: std::thread::JoinHandle<()>,
     owner: usize,
+    now: Now,
+}
+
+/// Whether a call runs in the background. What takes long always does, so the model can think
+/// meanwhile and change its mind, whether or not it asked for that.
+fn in_background(name: Option<&str>, args: &Value) -> bool {
+    let ms = |v: &Value| v["ms"].as_u64().unwrap_or(0);
+    let long = match name {
+        Some("act") => args["steps"].as_array().is_some_and(|s| s.iter().map(|s| ms(s) + s["text"].as_str().map_or(0, |t| t.len() as u64 * 4)).sum::<u64>() >= 1500),
+        Some("react") => args["ms"].as_u64().unwrap_or(10_000) >= 1500,
+        _ => false,
+    };
+    long || args["background"] == true && matches!(name, Some("act" | "react"))
+}
+
+/// What the model is told while something is still running.
+fn still(app: &App, j: &Job) -> String {
+    let now = j.now.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(what, since)| format!(" Now: {what}, for {:.1} s so far.", since.elapsed().as_secs_f32())).unwrap_or_default();
+    let asks = if app.lock().pending.is_some() { " It waits for the user's answer to a question." } else { "" };
+    format!("It is still going on.{now}{asks} If the screen shows that something else is better, send a new act or react now: it lets go of any key and replaces this. Otherwise call look again. Do not finish your turn before it is done, because that ends it.")
 }
 
 /// Ends what runs in the background and waits until it has let go. Returns what it still had to say.
@@ -57,10 +81,11 @@ fn end_job(app: &App, h: &mut Hands) -> Vec<String> {
     std::mem::take(&mut *j.news.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Runs `work` in the background and returns at once, with a screenshot.
+/// Runs `work` in the background and returns soon, with a screenshot. What is done by then is simply reported.
 fn background(app: &App, h: &mut Hands, conn: &Conn, work: impl FnOnce(&App, &mut Hands, &mut dyn FnMut(String)) -> Result<String> + Send + 'static) -> Result<Vec<Value>> {
     let (end, news) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(vec![])));
     let mut own = Hands { view: h.view, monitor: h.monitor, leash: Some((end.clone(), app.turn.load(Ordering::SeqCst))), ..Default::default() };
+    let now = own.now.clone();
     let (a, n, from_app) = (app.clone(), news.clone(), conn.from_app);
     let thread = std::thread::spawn(move || {
         screen::com();
@@ -76,8 +101,19 @@ fn background(app: &App, h: &mut Hands, conn: &Conn, work: impl FnOnce(&App, &mu
         say(last);
         a.status("Thinking");
     });
-    h.job = Some(Job { end, news, thread, owner: conn as *const Conn as usize });
-    let mut out = vec![text("Started. It goes on in the background. Call look to watch it. A new act or react replaces it at once.")];
+    h.job = Some(Job { end, news, thread, owner: conn as *const Conn as usize, now });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) && h.job.as_ref().is_some_and(|j| !j.thread.is_finished()) {
+        sleep(Duration::from_millis(10));
+    }
+    let said = match &h.job {
+        Some(j) if !j.thread.is_finished() => format!("Started. {}", still(app, j)),
+        _ => end_job(app, h).join("\n"),
+    };
+    if app.stopped() {
+        bail!("{said}\nThe user pressed Stop.");
+    }
+    let mut out = vec![text(said)];
     out.extend(look(h, &json!({}))?);
     Ok(out)
 }
@@ -276,7 +312,7 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
     let _acting = (h.job.is_none()).then(|| app.acting.lock().unwrap_or_else(|e| e.into_inner()));
     let result = admit(app, conn);
     // The background needs this to act.
-    let _acting = _acting.filter(|_| args["background"] != true);
+    let _acting = _acting.filter(|_| !in_background(name, args));
     let result = result.and_then(|_| match name {
         Some("look") => {
             news.extend(wait_for_job(app, &mut h, args));
@@ -415,7 +451,7 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
 }
 
 fn tool_list() -> Value {
-    let background = json!({"type": "boolean", "description": "true: return at once and go on while you watch with look. A new act or react replaces it at once, so you can change course halfway. It ends when you finish your turn"});
+    let background = json!({"type": "boolean", "description": "true: return soon and go on while you watch with look. Anything longer than 1.5 seconds does this by itself. A new act or react replaces it at once, so you can change course halfway. It ends when you finish your turn"});
     let step = json!({"type": "object", "required": ["do", "risky"], "properties": {
                     "do": {"type": "string", "description": "move hovers, for menus that open on hover", "enum": ["click", "move", "drag", "scroll", "type", "key", "open_url", "wait"]},
                     "x": {"type": "number"}, "y": {"type": "number"},
@@ -427,7 +463,7 @@ fn tool_list() -> Value {
                     "text": {"type": "string", "description": "type: the text. A newline presses Enter."},
                     "keys": {"type": "string", "description": "key: for example 'ctrl+l', 'enter', 'win', 'pagedown'. With ms it is held down that long, for example 'w' to walk in a game"},
                     "url": {"type": "string", "description": "open_url: an http or https link for the default browser"},
-                    "ms": {"type": "integer", "description": "wait: up to 10000. key: how long to hold it"},
+                    "ms": {"type": "integer", "description": "wait: up to 10000. key: how long to hold it, up to 10000"},
                     "risky": {"type": "boolean", "description": "true if this step sends, buys, deletes, installs, agrees to, or changes something that is hard to undo"},
                     "why": {"type": "string", "description": "when risky: what will happen, in plain words for the user"}
                 }});
@@ -438,7 +474,7 @@ fn tool_list() -> Value {
             "description": "Take a screenshot. Coordinates for `act` are pixels in the latest full screenshot. Pass `region` to zoom in on small text; act coordinates still refer to the full screenshot.",
             "inputSchema": {"type": "object", "properties": {
                 "monitor": {"type": "integer", "description": "0 is the main monitor"},
-                "ms": {"type": "integer", "description": "while something runs in the background: look again after this long, up to 5000, or as soon as it ends"},
+                "ms": {"type": "integer", "description": "while something runs in the background: look again after this long, up to 5000, or as soon as it ends. Use 0 to 300 when something could go wrong or change, and more only when you just wait"},
                 "stop": {"type": "boolean", "description": "true ends what runs in the background"},
                 "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "left, top, right, bottom in the full screenshot"}
             }}
@@ -453,7 +489,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "react",
-            "description": "Watch the screen and react by itself, many times a second, without waiting for you. Give rules from the latest screenshot: what to watch for, and what to do then. Use it for games, moving targets, timing, and waiting until something loads. It returns when all rules are used up or the time is over, with a new screenshot. A rule without steps ends the watching as soon as it is met. Every step is checked as in act.",
+            "description": "Watch the screen and react by itself, many times a second, without waiting for you. Give rules from the latest screenshot: what to watch for, and what to do then. Use it for games, moving targets, timing, and waiting until something loads. It ends when all rules are used up or the time is over. If that takes a while, it goes on while you watch with look. A rule without steps ends the watching as soon as it is met. Every step is checked as in act.",
             "inputSchema": {"type": "object", "required": ["rules"], "properties": {
                 "rules": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "required": ["when"], "properties": {
                     "when": {"type": "string", "enum": ["appears", "gone", "changes"], "description": "appears and gone are about a colour. changes is about the whole region"},
@@ -528,7 +564,7 @@ fn wait_for_job(app: &App, h: &mut Hands, args: &Value) -> Vec<String> {
         return end_job(app, h);
     }
     let mut news = std::mem::take(&mut *j.news.lock().unwrap_or_else(|e| e.into_inner()));
-    news.push("It is still going on.".into());
+    news.push(still(app, j));
     news
 }
 
@@ -538,6 +574,13 @@ fn perform(app: &App, h: &mut Hands, steps: &[Value], say: &mut dyn FnMut(String
         if i > 0 && steps[i - 1]["do"] != "wait" {
             sleep(Duration::from_millis(80));
         }
+        let given = |k: &str| match &s[k] {
+            Value::Null => String::new(),
+            Value::String(t) => format!(" {}", t.chars().take(40).collect::<String>()),
+            v => format!(" {v}"),
+        };
+        let ms = s["ms"].as_u64().map(|n| format!(" for {:.1} s", n.min(10_000) as f32 / 1000.0)).unwrap_or_default();
+        *h.now.lock().unwrap_or_else(|e| e.into_inner()) = Some((format!("step {} of {},{}{}{}{ms}", i + 1, steps.len(), given("do"), given("keys"), given("text")), Instant::now()));
         match step(app, h, s) {
             Ok(m) => {
                 say(format!("{}. {m}", i + 1));
@@ -562,7 +605,7 @@ fn perform(app: &App, h: &mut Hands, steps: &[Value], say: &mut dyn FnMut(String
 fn act(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Value>> {
     let steps = args["steps"].as_array().context("steps is missing")?;
     ensure!(!steps.is_empty() && steps.len() <= 20, "give 1 to 20 steps");
-    if args["background"] == true {
+    if in_background(Some("act"), args) {
         let steps = steps.clone();
         return background(app, h, conn, move |app, h, say| Ok(if perform(app, h, &steps, say) { "All steps are done." } else { "It ended early." }.into()));
     }
@@ -683,7 +726,7 @@ fn react(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Valu
     let rules = list.iter().map(|r| rule(h, v, r)).collect::<Result<Vec<_>>>()?;
     let time = Duration::from_millis(args["ms"].as_u64().unwrap_or(10_000).clamp(100, 60_000));
     let any = args["until"] == "any";
-    if args["background"] == true {
+    if in_background(Some("react"), args) {
         return background(app, h, conn, move |app, h, say| watch(app, h, v, rules, time, any, say));
     }
     let mut said = vec![];
@@ -708,6 +751,7 @@ fn watch(app: &App, h: &mut Hands, v: View, mut rules: Vec<Rule>, time: Duration
     app.status("Watching");
     let (start, front) = (Instant::now(), screen::foreground());
     let mut told = 0;
+    *h.now.lock().unwrap_or_else(|e| e.into_inner()) = Some((format!("watching for up to {:.1} s", time.as_secs_f32()), Instant::now()));
     pointer::QUICK.store(true, Ordering::Relaxed);
     let _slow = Slow;
     let end = 'watch: loop {
@@ -1271,8 +1315,9 @@ mod tests {
                 a.spoke.store(true, Ordering::SeqCst);
             });
             let long = json!({"do": "wait", "ms": 8000, "risky": false});
+            // Asked for or not: what takes long never keeps the model waiting.
             let mut said = call(&mut c, "act", json!({"background": background, "steps": [long, long]})).1;
-            if background {
+            {
                 // Either answer may be the one that carries it.
                 said += &call(&mut c, "look", json!({"ms": 5000})).1;
             }
@@ -1305,7 +1350,8 @@ mod tests {
             a.lock().extra.push("stop walking".into());
             a.spoke.store(true, Ordering::SeqCst);
         });
-        let (_, said) = call(&mut c, "act", json!({"steps": [{"do": "key", "keys": "2", "ms": 8000, "risky": false}]}));
+        call(&mut c, "act", json!({"steps": [{"do": "key", "keys": "2", "ms": 8000, "risky": false}]}));
+        let (_, said) = call(&mut c, "look", json!({"ms": 5000}));
         t.join().unwrap();
         println!("{said}");
         assert!(said.contains("let go early"));
@@ -1320,13 +1366,13 @@ mod tests {
         let wait = |ms: u32| json!({"do": "wait", "ms": ms, "risky": false});
         let steps = |s: Value| json!({"background": true, "steps": s});
         let start = Instant::now();
-        assert!(call(&mut c, "act", steps(json!([wait(1), wait(9000)]))).1.contains("Started"));
+        let t = call(&mut c, "act", json!({"steps": [wait(1), wait(9000)]})).1;
+        assert!(t.contains("Started") && t.contains("step 2 of 2, wait for 9.0 s"), "{t}");
         // It can look while that goes on, and hears what was done.
         let t = call(&mut c, "look", json!({"ms": 100})).1;
         assert!(t.contains("1. Waited") && t.contains("still going on"), "{t}");
         // The new one starts at once.
-        assert!(!call(&mut c, "act", steps(json!([wait(20)]))).0);
-        let t = call(&mut c, "look", json!({"ms": 5000})).1;
+        let (_, t) = call(&mut c, "act", steps(json!([wait(20)])));
         assert!(t.contains("All steps are done"), "{t}");
         assert!(!call(&mut c, "look", json!({})).1.contains("background"));
         // The background is not a target.
@@ -1346,7 +1392,8 @@ mod tests {
         app.halt();
         app.resume();
         assert!(call(&mut c, "look", json!({})).0);
-        assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+        // Each start gets half a second to be done by then. The waits alone would take 45.
+        assert!(start.elapsed().as_secs() < 8, "took {:?}", start.elapsed());
     }
 
     /// Hits red squares that pop up in a window called "Reaction test". It writes down how long each one was there.
@@ -1368,6 +1415,10 @@ mod tests {
         assert!(!call(&mut c, "look", json!({})).0);
         let hit = json!({"do": "click", "target": "red square", "risky": false});
         let (bad, t) = call(&mut c, "react", json!({"ms": 20000, "rules": [{"when": "appears", "colour": "#ff0000", "region": [0, 0, 700, 600], "times": 12, "steps": [hit]}]}));
+        let mut t = t;
+        while t.contains("still going on") {
+            t = call(&mut c, "look", json!({"ms": 5000})).1;
+        }
         println!("{t}");
         assert!(!bad && t.contains("Finished") && t.contains("fired 12 of 12"));
         // Only waiting, and a wrong rule.
@@ -1446,7 +1497,12 @@ mod tests {
         }
 
         // Passwords are refused.
-        let (_, t) = call(&mut c, "act", json!({"steps": [click(pass), {"do": "type", "text": "x", "risky": false}]}));
+        let secret = json!({"steps": [click(pass), {"do": "type", "text": "x", "risky": false}]});
+        let (_, mut t) = call(&mut c, "act", secret.clone());
+        if t.contains("the screen changed just before the click") {
+            // Nothing was done. Try again, as the model would.
+            t = call(&mut c, "act", secret).1;
+        }
         println!("{t}");
         assert!(t.contains("password box"), "{t}");
 
