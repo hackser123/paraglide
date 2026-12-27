@@ -416,7 +416,23 @@ pub fn type_text(text: &str, stop: impl Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
+/// The keys that Paraglide pressed last.
+static OURS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(vec![]);
+
+/// True if one of these is a key that Paraglide pressed itself.
+pub fn pressed_by_us(keys: &[u16]) -> bool {
+    // Pressing Ctrl, Shift or Alt counts as the left one.
+    let side = |k: u16| match k {
+        0x10 => 0xA0,
+        0x11 => 0xA2,
+        0x12 => 0xA4,
+        k => k,
+    };
+    OURS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| keys.contains(&side(*k)))
+}
+
 fn downs_and_ups(vks: &[u16]) -> (Vec<INPUT>, Vec<INPUT>) {
+    *OURS.lock().unwrap_or_else(|e| e.into_inner()) = vks.to_vec();
     let flags = |vk: u16| {
         // Arrows, Home/End, Page keys, Insert/Delete and the Windows key are "extended" keys.
         if matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }
@@ -441,6 +457,14 @@ pub fn hold(combo: &str, time: Duration, stop: impl Fn() -> bool) -> Result<()> 
         sleep(Duration::from_millis(10));
     }
     send(&ups).and(pressed)
+}
+
+#[cfg(test)]
+pub fn hold_code(vk: u16, time: Duration) {
+    let (downs, ups) = downs_and_ups(&[vk]);
+    send(&downs).unwrap();
+    sleep(time);
+    send(&ups).unwrap();
 }
 
 pub fn parse_keys(combo: &str) -> Result<Vec<u16>> {

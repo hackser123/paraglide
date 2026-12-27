@@ -75,6 +75,10 @@ pub struct State {
     /// Paraglide was opened again, so bring this one up.
     pub show: bool,
     pub toggle_voice: bool,
+    /// Held down to talk. None: push to talk is off.
+    pub talk_keys: Vec<u16>,
+    /// The user is choosing new keys for that.
+    pub picking: bool,
     /// Set by the tools when the panel covers the spot Claude wants to click.
     pub move_away: Option<(i32, i32)>,
 }
@@ -97,6 +101,8 @@ pub struct Shared {
     pub turn: AtomicU64,
     /// The user said something that the model has not heard yet. What is running lets go at once.
     pub spoke: AtomicBool,
+    /// The push to talk keys are down.
+    pub held: AtomicBool,
     /// Held while a tool call runs.
     pub acting: Mutex<()>,
     pub ctx: OnceLock<eframe::egui::Context>,

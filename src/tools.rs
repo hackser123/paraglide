@@ -830,6 +830,12 @@ fn yield_to_user(app: &App) -> Result<()> {
         !app.user_clicked.swap(false, Ordering::SeqCst),
         "the user clicked somewhere, so the screen may have changed. Look at the new screenshot before going on"
     );
+    // The key they hold could also change what a click or key of ours does.
+    while app.held.load(Ordering::SeqCst) {
+        ensure!(!app.stopped(), "stopped by the user");
+        app.status("Listening");
+        sleep(Duration::from_millis(20));
+    }
     while screen::is_ours(screen::foreground()) && !app.lock().draft.is_empty() {
         ensure!(!app.stopped(), "stopped by the user");
         app.status("Paused while you type");
@@ -913,6 +919,7 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
     ensure!(!app.spoke.load(Ordering::SeqCst), "the user said something, so this was not done");
     ensure!(!h.over(app), "replaced by a new plan");
     yield_to_user(app)?;
+    ensure!(!h.over(app), "the plan changed, so this was not done");
     app.status("Working");
     let h = &*h;
     let get = |k: &str| s[k].as_str().unwrap_or("");

@@ -98,20 +98,21 @@ pub fn off(app: &App) {
     }
 }
 
-pub fn on(app: App, out: Sender<String>) {
+/// `held`: for as long as a key is held. All that is said becomes one message.
+pub fn on(app: App, out: Sender<String>, held: bool) {
     let run = RUN.fetch_add(1, Ordering::SeqCst) + 1;
     app.lock().listening = true;
     std::thread::spawn(move || {
         crate::screen::com();
         let live = || RUN.load(Ordering::SeqCst) == run;
         if crate::whisper::installed() {
-            match crate::whisper::listen(&app, &out, &live) {
+            match crate::whisper::listen(&app, &out, &live, held) {
                 Ok(()) => return,
                 Err(e) if live() => app.log(Who::Note, format!("{e:#}. Using Windows dictation instead.")),
                 Err(_) => return,
             }
         }
-        if let Err(e) = online(&app, &out, &live) {
+        if let Err(e) = online(&app, &out, &live, held) {
             if !live() {
                 return;
             }
@@ -136,7 +137,7 @@ pub fn on(app: App, out: Sender<String>) {
     });
 }
 
-fn online(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Result<()> {
+fn online(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool, held: bool) -> Result<()> {
     let r = SpeechRecognizer::new()?;
     let topic = SpeechRecognitionTopicConstraint::Create(SpeechRecognitionScenario::Dictation, &HSTRING::from("dictation"))?;
     r.Constraints()?.Append(&topic)?;
@@ -193,7 +194,8 @@ fn online(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Result<()
             session.StartAsync()?.join()?;
         }
     }
-    let _ = session.CancelAsync().and_then(|a| a.join());
+    // After push to talk, what was said still counts.
+    let _ = if held { session.StopAsync() } else { session.CancelAsync() }.and_then(|a| a.join());
     Ok(())
 }
 
@@ -302,7 +304,7 @@ mod tests {
         app.lock().unsure = true;
         let (tx, rx) = std::sync::mpsc::channel();
         let start = std::time::Instant::now();
-        online(&app, &tx, &|| start.elapsed().as_secs() < 14).unwrap();
+        online(&app, &tx, &|| start.elapsed().as_secs() < 14, false).unwrap();
         println!("heard: {:?}", rx.try_iter().collect::<Vec<_>>());
         println!("notes: {:?}", app.lock().log.iter().map(|(_, t)| t).collect::<Vec<_>>());
         assert!(!app.lock().unsure);

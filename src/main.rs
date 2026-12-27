@@ -8,6 +8,7 @@ mod glass;
 mod link;
 mod motion;
 mod pointer;
+mod push;
 mod react;
 mod risk;
 mod screen;
@@ -54,6 +55,7 @@ fn main() -> anyhow::Result<()> {
     watch_user(app.clone());
     if !sample {
         watch_sign_in(app.clone());
+        push::watch(app.clone());
     }
     let a = app.clone();
     screen::hotkeys(move |window| {

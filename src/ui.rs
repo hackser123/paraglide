@@ -6,7 +6,7 @@ use crate::shared::{App, Who};
 use crate::motion::{self, Swap};
 use crate::voice::{self, Heard};
 use crate::glass::{Glass, Light};
-use crate::{blur, pointer, risk::clip, screen, sound};
+use crate::{blur, pointer, push, risk::clip, screen, sound};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, RichText, Sense, Stroke, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -115,6 +115,12 @@ pub struct Panel {
     dragging: bool,
     /// The mouse is on the icon, so the window makes room for the slider before it is needed.
     near: bool,
+    /// The mic is on because the push to talk keys are down.
+    pushed: bool,
+    /// The last message was spoken with them, so the reply is read aloud too.
+    spoke: bool,
+    /// The push to talk keys that are saved.
+    keys: Vec<u16>,
     /// The icon is held down and shows as the effort slider.
     sliding: bool,
     /// The pointer has moved since then, so it decides the level.
@@ -196,12 +202,17 @@ impl Panel {
         if let Some(b) = std::env::var("PARAGLIDE_BRAIN").ok().and_then(|n| Brain::from_name(&n)) {
             agent.brain = b;
         }
+        let talk_keys: Vec<u16> = match saved["talk_keys"].as_array() {
+            Some(a) => a.iter().filter_map(|k| k.as_u64()).filter(|k| *k < 0xFF).map(|k| k as u16).collect(),
+            None => vec![push::DEFAULT],
+        };
         {
             let mut s = app.lock();
             s.ask_everything = saved["ask_everything"].as_bool().unwrap_or(false);
             s.always_welcome = saved["always_allow"].as_bool().unwrap_or(false);
             s.no_stops = !saved["stop_if_risky"].as_bool().unwrap_or(true);
             s.auto_send = saved["send_spoken"].as_bool().unwrap_or(true);
+            s.talk_keys = talk_keys.clone();
             s.brain = agent.brain;
             s.via_app = set.in_app.get(agent.brain as usize).copied().unwrap_or(false);
             s.quick = agent.quick;
@@ -228,6 +239,9 @@ impl Panel {
             dragging: false,
             spot: 1,
             near: false,
+            pushed: false,
+            spoke: false,
+            keys: talk_keys,
             size: vec2(NARROW, 90.0),
             needs: (Vec2::ZERO, 0.0),
             slide: Vec2::ZERO,
@@ -280,14 +294,16 @@ impl Panel {
             "text": self.set.text, "back": self.set.back, "speed": self.set.speed, "aloud": self.set.aloud,
             "model": self.agent.models[0], "chatgpt_model": self.agent.models[1], "ollama_model": self.agent.models[2], "brain": self.agent.brain.name(), "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "always_allow": s.always_welcome, "send_spoken": s.auto_send, "via_app": in_app[0], "chatgpt_app": in_app[1],
             "speaker": *sound::SPEAKER.lock().unwrap(),
-            "effort": self.set.effort.map(|e| EFFORT[e].0), "speed_mode": self.agent.quick
+            "effort": self.set.effort.map(|e| EFFORT[e].0), "speed_mode": self.agent.quick, "talk_keys": s.talk_keys
         });
         let _ = std::fs::write(settings_path(), v.to_string());
     }
 
     fn mic(&mut self, on: bool) {
-        if on {
-            voice::on(self.app.clone(), self.tx.clone());
+        if on && cfg!(test) {
+            self.app.lock().listening = true; // tests leave the microphone alone
+        } else if on {
+            voice::on(self.app.clone(), self.tx.clone(), self.pushed);
         } else {
             voice::off(&self.app);
             voice::hush();
@@ -346,7 +362,7 @@ impl Panel {
             (new.collect::<Vec<_>>().join(" "), s.log.len())
         };
         self.spoken = len;
-        if !say.is_empty() && self.set.aloud && self.app.lock().listening {
+        if !say.is_empty() && self.set.aloud && (self.spoke || self.app.lock().listening) {
             voice::speak(say);
         }
     }
@@ -391,6 +407,7 @@ impl Panel {
     fn submit(&mut self) {
         let t = std::mem::take(&mut self.app.lock().draft);
         if !t.trim().is_empty() {
+            self.spoke = false;
             self.deliver(t.trim());
         }
     }
@@ -837,9 +854,25 @@ impl Panel {
             ui.color_edit_button_srgb(&mut self.set.back).on_hover_text("Caption background");
         });
         ui.horizontal(|ui| {
-            motion::switch(ui, &mut self.set.aloud, "Read aloud", true).on_hover_text("Speak replies while the mic is on");
+            motion::switch(ui, &mut self.set.aloud, "Read aloud", true).on_hover_text("Speak replies when you talk");
             let mut s = self.app.lock();
             motion::switch(ui, &mut s.auto_send, "Auto-send", true).on_hover_text("Send speech right away");
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (keys, picking) = { let s = self.app.lock(); (s.talk_keys.clone(), s.picking) };
+            ui.label("Push to talk");
+            let text = if picking { "Press a key...".into() } else if keys.is_empty() { "Off".into() } else { clip(&push::name(&keys), 26) };
+            let tip = "Hold it in any app to talk, and let go to send. Click to change it: press a key, a few keys together, or a side button of the mouse. Escape keeps the old one. The key still does its usual job too";
+            if motion::button(ui, text, picking, false).on_hover_text(tip).clicked() {
+                self.app.lock().picking = !picking;
+                if let Some(id) = ui.memory(|m| m.focused()) {
+                    ui.memory_mut(|m| m.surrender_focus(id)); // or the key would be typed as well
+                }
+            }
+            if !keys.is_empty() && !picking && motion::button(ui, "Turn off", false, false).clicked() {
+                self.app.lock().talk_keys.clear();
+            }
         });
         ui.horizontal(|ui| {
             let mut s = self.app.lock();
@@ -1044,12 +1077,27 @@ impl eframe::App for Panel {
             let mut s = self.app.lock();
             (std::mem::take(&mut s.toggle_window) || (std::mem::take(&mut s.show) && !self.visible), std::mem::take(&mut s.toggle_voice), s.pending.is_some(), s.listening)
         };
+        // Push to talk. If the mic is on already, there is nothing to do.
+        let held = self.app.held.load(Ordering::SeqCst);
+        if held && !self.pushed && !listening && !talk {
+            voice::hush();
+            (self.pushed, self.spoke) = (true, true);
+            self.mic(true);
+        } else if !held && self.pushed {
+            self.mic(false);
+            self.pushed = false;
+        }
+        let keys = self.app.lock().talk_keys.clone();
+        if keys != self.keys {
+            self.keys = keys;
+            Panel::save(self);
+        }
         if talk {
             self.mic(!listening);
             self.open = true;
             self.focus = listening;
         }
-        let show = !self.quitting && if window { !self.visible } else { self.visible || question || talk };
+        let show = !self.quitting && if window { !self.visible } else { self.visible || question || talk || self.pushed };
         if show != self.visible || (window && question) {
             self.visible = show || (question && !self.quitting);
             if self.visible && !self.shown {
@@ -1072,6 +1120,7 @@ impl eframe::App for Panel {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if !(self.visible && self.open && self.settings) {
+            self.app.lock().picking = false;
             self.sound = None; // lets go of the microphone
         }
         ctx.request_repaint_after(Duration::from_millis(if !self.shown { 200 } else if listening || self.app.lock().busy { 16 } else { 33 }));
@@ -1306,6 +1355,28 @@ mod tests {
             let e = egui::Event::PointerButton { pos: pos2(x, 25.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             self.run(then, vec![e]);
         }
+    }
+
+    #[test]
+    fn holding_the_key_switches_the_mic_on() {
+        let mut m = Mouse::new();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (app, ctx) = (m.panel.app.clone(), m.ctx.clone());
+        assert_eq!(app.lock().talk_keys, m.panel.keys);
+        let mut hold = |p: &mut Panel, on: bool| {
+            app.held.store(on, Ordering::SeqCst);
+            eframe::App::logic(p, &ctx, &mut frame);
+            app.lock().listening
+        };
+        m.panel.open = false;
+        m.panel.visible = false;
+        assert!(hold(&mut m.panel, true) && m.panel.pushed && m.panel.visible && !m.panel.open);
+        assert!(hold(&mut m.panel, true));
+        assert!(!hold(&mut m.panel, false) && !m.panel.pushed && m.panel.spoke);
+        // It does not switch off a mic that was on already.
+        m.panel.app.lock().listening = true;
+        assert!(hold(&mut m.panel, true) && !m.panel.pushed);
+        assert!(hold(&mut m.panel, false));
     }
 
     /// The whole panel in a window that follows its size, with the text box closed.

@@ -53,6 +53,8 @@ The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` 
 
 **Voice:** Whisper recognizes speech on this computer, so your voice is not sent anywhere for that. The recognized text goes to the model you picked. It is in `%USERPROFILE%\.paraglide-voice` (`base.en.bin` is the fast model; without it, the more accurate `small.en.bin` is used) and is English only. Delete that folder to remove it; Paraglide then falls back to Windows dictation. While the mic is on, the icon grows with the sound, and a pause ends your sentence. If you mute while talking, what you said so far still counts. Press the X next to it to drop it before it is sent.
 
+**Push to talk:** hold F8 in any app, speak, and let go. All you said while holding it becomes one message, also with pauses in it, and Paraglide does nothing on the screen until you let go. To change the key, open **...**, click the key next to **Push to talk** and press another one, a few together (such as Ctrl and M), or a side button of the mouse. The key also keeps its usual job in the app you are in, so pick one you do not need there. Paraglide only looks at the keys you chose, and at the others only while you are choosing.
+
 **Sound:** **...** > **Sound** picks the microphone and the speaker. The bar shows how loud the microphone is. Paraglide listens to the default microphone, so picking one changes it in Windows too. The speaker is only for Paraglide's voice.
 
 **Effort:** hold the icon for a moment and it turns into a slider, from Low to Max. Slide, then let go. Higher effort thinks longer and uses more of your plan. It applies from your next message. In app mode, Paraglide passes your choice to the chat, which sets it if it can.
@@ -64,6 +66,7 @@ The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` 
 | Click the blob | Open or close the text box |
 | Drag the blob | Move it to the left, middle or right |
 | Square button, or Esc twice | Stop at once |
+| Hold F8 | Push to talk: the mic is on while you hold it, in any app. Let go to send |
 | Ctrl+Alt+Space | Show or hide |
 | Ctrl+Alt+D | Switch between voice and typing |
 | Type or say something while it works | Cut in. It lets go of any key it holds and does what you said |

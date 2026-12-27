@@ -239,7 +239,7 @@ mod tests {
         let meters: Vec<_> = all.iter().map(|m| (m, Meter::open(&m.id))).collect();
         let app = crate::shared::App::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        crate::voice::on(app.clone(), tx);
+        crate::voice::on(app.clone(), tx, false);
         std::thread::sleep(Duration::from_millis(3500));
         let quiet: Vec<f32> = meters.iter().map(|(_, m)| m.as_ref().map_or(-1.0, |m| m.level())).collect();
         *SPEAKER.lock().unwrap() = speakers().unwrap().into_iter().find(|s| s.name.starts_with("Speakers (Realtek")).map(|s| s.id);

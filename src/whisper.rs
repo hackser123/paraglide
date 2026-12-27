@@ -183,13 +183,20 @@ struct Splitter {
     quiet: usize,
     voiced: usize,
     talking: bool,
+    /// Pauses do not end a sentence.
+    whole: bool,
     /// From 0 to 1, for the icon.
     level: f32,
 }
 
 impl Splitter {
     fn new() -> Self {
-        Splitter { floor: 0.004, last_in: 0.0, last_out: 0.0, before: vec![], sound: vec![], loud: 0, quiet: 0, voiced: 0, talking: false, level: 0.0 }
+        Splitter { floor: 0.004, last_in: 0.0, last_out: 0.0, before: vec![], sound: vec![], loud: 0, quiet: 0, voiced: 0, talking: false, whole: false, level: 0.0 }
+    }
+
+    /// For push to talk: all of it is one message, up to a minute.
+    fn whole(whole: bool) -> Self {
+        Splitter { whole, ..Splitter::new() }
     }
 
     /// Takes 20 ms of sound. Returns a sentence when one has ended.
@@ -229,7 +236,8 @@ impl Splitter {
             self.quiet += 1;
         }
         // A pause of half a second ends a sentence, and so does 25 seconds of talking.
-        if self.quiet < 25 && self.sound.len() < 25 * RATE {
+        let (pause, longest) = if self.whole { (usize::MAX, 60) } else { (25, 25) };
+        if self.quiet < pause && self.sound.len() < longest * RATE {
             return None;
         }
         self.finish()
@@ -366,7 +374,7 @@ fn work(app: &App, rx: Receiver<Said>, out: &Sender<String>, recognize: impl Fn(
 }
 
 /// Listens until `live` says no, and sends each sentence.
-pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Result<()> {
+pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool, held: bool) -> Result<()> {
     let (mut device, mut id) = default_mic()?;
     let mut mic = Mic::open(&device)?;
     app.lock().unsure = false;
@@ -386,7 +394,7 @@ pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Resul
         work(&app2, rx, &out2, |sound| server.text(sound));
     });
 
-    let (mut cut, mut wait, mut own_voice) = (Splitter::new(), vec![], false);
+    let (mut cut, mut wait, mut own_voice) = (Splitter::whole(held), vec![], false);
     let (start, mut checked, mut any, mut told) = (Instant::now(), Instant::now(), false, false);
     let mut cancels = CANCELS.load(Ordering::SeqCst);
     while live() {
@@ -409,7 +417,7 @@ pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Resul
             {
                 (device, id) = (d, now);
                 if let Ok(m) = Mic::open(&device) {
-                    (mic, cut) = (m, Splitter::new());
+                    (mic, cut) = (m, Splitter::whole(held));
                 }
             }
         }
@@ -492,6 +500,18 @@ mod tests {
     }
 
     #[test]
+    fn push_to_talk_keeps_pauses() {
+        let mut cut = Splitter::whole(true);
+        run(&mut cut, &tone(0.3, 0.01));
+        for _ in 0..2 {
+            assert!(run(&mut cut, &tone(1.0, 0.3)).is_empty());
+            assert!(run(&mut cut, &tone(1.5, 0.01)).is_empty());
+        }
+        let long = cut.finish().unwrap().len() as f32 / RATE as f32;
+        assert!((4.5..5.5).contains(&long), "{long}");
+    }
+
+    #[test]
     fn muting_keeps_the_sentence_and_the_x_drops_it() {
         // Muted in the middle of a sentence.
         let mut cut = Splitter::new();
@@ -530,6 +550,25 @@ mod tests {
         assert_eq!(clean(" (music) Open  Notepad.\n"), "Open Notepad.");
     }
 
+    /// Any longer, and push to talk would miss the first word. Nothing is kept or recognized.
+    #[test]
+    #[ignore = "opens the real microphone"]
+    fn the_microphone_opens_quickly() {
+        crate::screen::com();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let mic = Mic::open(&default_mic().unwrap().0).unwrap();
+            let opened = start.elapsed();
+            let mut sound = vec![];
+            while sound.is_empty() && start.elapsed().as_secs() < 2 {
+                sleep(Duration::from_millis(2));
+                mic.read(&mut sound).unwrap();
+            }
+            println!("open after {opened:?}, first sound after {:?}", start.elapsed());
+            assert!(start.elapsed().as_millis() < 400);
+        }
+    }
+
     /// Needs PARAGLIDE_WAV, a 16 kHz recording of someone speaking.
     #[test]
     #[ignore = "needs the voice program"]
@@ -551,5 +590,12 @@ mod tests {
             all += &t.to_lowercase();
         }
         assert!(all.contains("open the computer settings") && all.contains("night light"), "{all}");
+        // Push to talk: twice, with a pause in between, is one message.
+        let twice = [sound.clone(), sound].concat();
+        let mut cut = Splitter::whole(true);
+        assert!(run(&mut cut, &twice).is_empty());
+        let t = s.text(&cut.finish().unwrap()).unwrap().to_lowercase();
+        println!("held: {t}");
+        assert_eq!(t.matches("night light").count(), 2, "{t}");
     }
 }
