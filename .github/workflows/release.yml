@@ -1,0 +1,25 @@
+# Builds Paraglide and puts it under Releases when a version tag such as v0.2.0 is pushed.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable
+        shell: bash
+      - run: cargo build --release --locked
+        env:
+          # So that it starts on PCs without the Visual C++ files.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - run: |
+          cp target/release/paraglide.exe Paraglide.exe
+          gh release create "$GITHUB_REF_NAME" Paraglide.exe --verify-tag --title "Paraglide ${GITHUB_REF_NAME#v}" --notes-file RELEASE_NOTES.md
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -4,7 +4,7 @@ A Skydive-style assistant for Windows, written in Rust and run by Claude, ChatGP
 
 ## Start
 
-1. Open `Paraglide.exe`.
+1. Download `Paraglide.exe` from [Releases](https://github.com/hackser123/paraglide/releases/latest) and open it.
 2. Press **Start**. The Claude app opens with a message filled in. Press Enter there once.
 3. Type or talk in Paraglide. Your messages go to that chat, and the replies show in Paraglide.
 
