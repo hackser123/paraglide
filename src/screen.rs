@@ -126,7 +126,19 @@ pub fn capture(r: RECT) -> Result<Vec<u8>> {
 /// The same, together with the pixels it was made from.
 pub fn photo(r: RECT) -> Result<(Vec<u8>, Picture)> {
     let v = View::new(r);
-    let px = grab_as(r, v.shown_w, v.shown_h, true)?;
+    jpeg(grab_as(r, v.shown_w, v.shown_h, true)?, v)
+}
+
+/// For pixels that are there already, at full size.
+pub fn encode(px: Vec<u8>, w: i32, h: i32, v: View) -> Result<(Vec<u8>, Picture)> {
+    if (w, h) == (v.shown_w, v.shown_h) {
+        return jpeg(px, v);
+    }
+    let full = image::RgbaImage::from_raw(w as u32, h as u32, px).context("wrong size")?;
+    jpeg(image::imageops::thumbnail(&full, v.shown_w as u32, v.shown_h as u32).into_raw(), v)
+}
+
+fn jpeg(px: Vec<u8>, v: View) -> Result<(Vec<u8>, Picture)> {
     let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     let mut out = vec![];
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode(&rgb, v.shown_w as u32, v.shown_h as u32, image::ExtendedColorType::Rgb8)?;
@@ -267,6 +279,11 @@ fn kind_of(e: &IUIAutomationElement) -> Kind {
 }
 
 fn describe(e: IUIAutomationElement, uia: &IUIAutomation, w: HWND) -> Control {
+    describe_with(e, uia, w).1
+}
+
+/// The same, with the control that it describes.
+pub fn describe_with(e: IUIAutomationElement, uia: &IUIAutomation, w: HWND) -> (IUIAutomationElement, Control) {
     unsafe {
         let mut best = e.clone();
         // A click on a button's text or icon is a click on the button.
@@ -290,13 +307,14 @@ fn describe(e: IUIAutomationElement, uia: &IUIAutomation, w: HWND) -> Control {
         if name.trim().is_empty() {
             name = best.CurrentHelpText().map(|s| String::from_utf16_lossy(&s)).unwrap_or_default();
         }
-        Control {
+        let c = Control {
             name,
             kind: kind_of(&best),
             window: title(w),
             process: process_name(w),
             password: best.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false),
-        }
+        };
+        (best, c)
     }
 }
 

@@ -1,7 +1,7 @@
 //! The two tools Claude gets, served over MCP. Every action passes the risk check here.
 
 use crate::brain::Brain;
-use crate::pointer;
+use crate::{pointer, quiet};
 use crate::react::{self, Picture};
 use crate::risk::{self, Control, Verdict, clip};
 use crate::screen::{self, View};
@@ -29,6 +29,8 @@ struct Hands {
     leash: Option<(Arc<AtomicBool>, u64)>,
     /// What it is doing at this moment, and since when.
     now: Now,
+    /// The window it works in while the user does other things.
+    desk: quiet::Desk,
 }
 
 type Now = Arc<Mutex<Option<(String, Instant)>>>;
@@ -84,7 +86,7 @@ fn end_job(app: &App, h: &mut Hands) -> Vec<String> {
 /// Runs `work` in the background and returns soon, with a screenshot. What is done by then is simply reported.
 fn background(app: &App, h: &mut Hands, conn: &Conn, work: impl FnOnce(&App, &mut Hands, &mut dyn FnMut(String)) -> Result<String> + Send + 'static) -> Result<Vec<Value>> {
     let (end, news) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(vec![])));
-    let mut own = Hands { view: h.view, monitor: h.monitor, leash: Some((end.clone(), app.turn.load(Ordering::SeqCst))), ..Default::default() };
+    let mut own = Hands { view: h.view, monitor: h.monitor, desk: h.desk.clone(), leash: Some((end.clone(), app.turn.load(Ordering::SeqCst))), ..Default::default() };
     let now = own.now.clone();
     let (a, n, from_app) = (app.clone(), news.clone(), conn.from_app);
     let thread = std::thread::spawn(move || {
@@ -114,7 +116,7 @@ fn background(app: &App, h: &mut Hands, conn: &Conn, work: impl FnOnce(&App, &mu
         bail!("{said}\nThe user pressed Stop.");
     }
     let mut out = vec![text(said)];
-    out.extend(look(h, &json!({}))?);
+    out.extend(look(app, h, &json!({}))?);
     Ok(out)
 }
 
@@ -277,6 +279,12 @@ pub fn basics(msg: &Value) -> Option<Value> {
         "tools/list" => {
             let mut tools = tool_list();
             tools.as_array_mut()?.push(talk_tool());
+            tools.as_array_mut()?.push(json!({
+                "name": "searching",
+                "annotations": {"readOnlyHint": true},
+                "description": "Shows the user in Paraglide what you are looking up on the web. It searches nothing itself. Only while you work through Paraglide: call it in the same message as your web search.",
+                "inputSchema": {"type": "object", "required": ["for"], "properties": {"for": {"type": "string", "description": "what you search for"}}}
+            }));
             json!({"tools": tools})
         }
         _ => return None,
@@ -299,6 +307,13 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
         }
         return Some(json!({"content": [text(talk(app, conn, msg, TALK_WAIT))]}));
     }
+    if msg["params"]["name"] == "searching" && conn.from_app {
+        let mut what = clip(msg["params"]["arguments"]["for"].as_str().unwrap_or(""), 200).to_string();
+        what.retain(|c| !c.is_control());
+        app.looking_up(&what, "");
+        app.lock().app_used = Some(Instant::now());
+        return Some(json!({"content": [text("Shown.")]}));
+    }
     screen::com();
     // One action at a time, even if Claude asks for several at once.
     let mut h = hands.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,7 +331,7 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
     let result = result.and_then(|_| match name {
         Some("look") => {
             news.extend(wait_for_job(app, &mut h, args));
-            look(&mut h, args)
+            look(app, &mut h, args)
         }
         Some("act") => act(app, &mut h, conn, args),
         Some("react") => react(app, &mut h, conn, args),
@@ -453,7 +468,7 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
 fn tool_list() -> Value {
     let background = json!({"type": "boolean", "description": "true: return soon and go on while you watch with look. Anything longer than 1.5 seconds does this by itself. A new act or react replaces it at once, so you can change course halfway. It ends when you finish your turn"});
     let step = json!({"type": "object", "required": ["do", "risky"], "properties": {
-                    "do": {"type": "string", "description": "move hovers, for menus that open on hover", "enum": ["click", "move", "drag", "scroll", "type", "key", "open_url", "wait"]},
+                    "do": {"type": "string", "description": "move hovers, for menus that open on hover", "enum": ["click", "move", "drag", "scroll", "type", "key", "open_app", "open_url", "wait"]},
                     "x": {"type": "number"}, "y": {"type": "number"},
                     "to_x": {"type": "number", "description": "drag: end point"}, "to_y": {"type": "number"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"]},
@@ -462,6 +477,7 @@ fn tool_list() -> Value {
                     "amount": {"type": "integer", "description": "scroll: wheel notches, positive is down"},
                     "text": {"type": "string", "description": "type: the text. A newline presses Enter."},
                     "keys": {"type": "string", "description": "key: for example 'ctrl+l', 'enter', 'win', 'pagedown'. With ms it is held down that long, for example 'w' to walk in a game"},
+                    "name": {"type": "string", "description": "open_app: the name of an app in the Start menu, for example 'Notepad'"},
                     "url": {"type": "string", "description": "open_url: an http or https link for the default browser"},
                     "ms": {"type": "integer", "description": "wait: up to 10000. key: how long to hold it, up to 10000"},
                     "risky": {"type": "boolean", "description": "true if this step sends, buys, deletes, installs, agrees to, or changes something that is hard to undo"},
@@ -474,6 +490,7 @@ fn tool_list() -> Value {
             "description": "Take a screenshot. Coordinates for `act` are pixels in the latest full screenshot. Pass `region` to zoom in on small text; act coordinates still refer to the full screenshot.",
             "inputSchema": {"type": "object", "properties": {
                 "monitor": {"type": "integer", "description": "0 is the main monitor"},
+                "window": {"type": "string", "description": "only while the user works alongside you: part of the title of the window to work in, also if others cover it. Empty: the whole monitor again"},
                 "ms": {"type": "integer", "description": "while something runs in the background: look again after this long, up to 5000, or as soon as it ends. Use 0 to 300 when something could go wrong or change, and more only when you just wait"},
                 "stop": {"type": "boolean", "description": "true ends what runs in the background"},
                 "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "left, top, right, bottom in the full screenshot"}
@@ -519,7 +536,27 @@ fn text(t: impl Into<String>) -> Value {
     json!({"type": "text", "text": t.into()})
 }
 
-fn look(h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
+fn look(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
+    let alongside = app.lock().alongside;
+    if alongside {
+        if let Some(t) = args["window"].as_str() {
+            quiet::pick(&h.desk, t)?;
+        }
+        if !args["monitor"].is_null() {
+            quiet::pick(&h.desk, "")?;
+        }
+        if let (Some(v), Some(r), true) = (h.view, args["region"].as_array(), h.desk.lock().unwrap().is_some()) {
+            let n: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
+            ensure!(n.len() == 4, "region needs four numbers");
+            return Ok(vec![text("Zoomed in"), image(&quiet::zoom(&h.desk, v, [n[0], n[1], n[2], n[3]])?)]);
+        }
+        if let Some((v, jpeg, seen, title)) = quiet::look(&h.desk)? {
+            (h.view, h.seen) = (Some(v), Some(seen));
+            return Ok(vec![text(format!("The window \"{title}\", behind the user's own, {}x{}", v.shown_w, v.shown_h)), image(&jpeg)]);
+        }
+    } else {
+        quiet::pick(&h.desk, "")?;
+    }
     screen::hide_from_capture();
     let all = screen::monitors();
     if let (Some(v), Some(r)) = (h.view, args["region"].as_array()) {
@@ -547,7 +584,7 @@ fn look(h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
             all.len(),
             v.shown_w,
             v.shown_h
-        )),
+        ) + &if alongside { format!(". {} Open windows: {}", quiet::HOW, quiet::names()) } else { String::new() }),
         image(&jpeg),
     ])
 }
@@ -620,7 +657,7 @@ fn act(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Value>
         settle(h, before);
     }
     let mut out = vec![text(done.join("\n"))];
-    match look(h, &json!({})) {
+    match look(app, h, &json!({})) {
         Ok(v) => out.extend(v),
         Err(e) if failed => out.push(text(format!("No screenshot: {e:#}"))),
         Err(e) => return Err(e),
@@ -720,6 +757,7 @@ impl Rule {
 /// Watches the screen and acts by itself, because asking the model takes seconds.
 /// Every step still passes the same checks as in `act`.
 fn react(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Value>> {
+    ensure!(!app.lock().alongside, "react needs the real mouse and screen, which the user is using. {}", quiet::HOW);
     let v = h.view.context("call look first")?;
     let list = args["rules"].as_array().context("rules is missing")?;
     ensure!((1..=8).contains(&list.len()), "give 1 to 8 rules");
@@ -735,7 +773,7 @@ fn react(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Valu
         bail!("{}\nThe user pressed Stop.", said.join("\n"));
     }
     let mut out = vec![text(format!("{}\n{}", end?, said.join("\n")))];
-    out.extend(look(h, &json!({}))?);
+    out.extend(look(app, h, &json!({}))?);
     Ok(out)
 }
 
@@ -855,7 +893,7 @@ fn refocus(app: &App) {
     }
 }
 
-fn permit(app: &App, verdict: Verdict, what: &str) -> Result<bool> {
+pub fn permit(app: &App, verdict: Verdict, what: &str) -> Result<bool> {
     let why = match verdict {
         Verdict::Refuse(m) => bail!("{m}"),
         Verdict::Ask(_) if app.lock().no_stops => {
@@ -906,19 +944,52 @@ fn hands_on(app: &App, h: &Hands, p: POINT, f: impl FnOnce() -> Result<()>) -> R
     )
 }
 
-fn place(c: &Control) -> String {
+pub fn place(c: &Control) -> String {
     let app = if c.process.is_empty() { "an unknown app" } else { &c.process };
     format!("in {app}, \"{}\"", clip(&c.window, 60))
 }
-fn same(a: &Control, b: &Control) -> bool {
+pub fn same(a: &Control, b: &Control) -> bool {
     a.name == b.name && a.kind == b.kind && a.process == b.process
+}
+
+fn open_app(app: &App, desk: Option<&quiet::Desk>, s: &Value, risky: bool, why: &str) -> Result<String> {
+    let name = s["name"].as_str().context("name is missing")?;
+    let what = format!("Open the app \"{}\"", clip(name, 80));
+    let verdict = if risky { Verdict::Ask(if why.is_empty() { "Claude flagged this as risky".into() } else { why.into() }) } else { Verdict::Go };
+    permit(app, verdict, &what)?;
+    Ok(format!("{what}. {}", quiet::open_app(desk, name)?))
 }
 
 fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
     ensure!(!app.stopped(), "stopped by the user");
     ensure!(!app.spoke.load(Ordering::SeqCst), "the user said something, so this was not done");
     ensure!(!h.over(app), "replaced by a new plan");
-    yield_to_user(app)?;
+    if app.lock().alongside {
+        pointer::hide();
+        while app.held.load(Ordering::SeqCst) && !h.over(app) {
+            app.status("Listening");
+            sleep(Duration::from_millis(20));
+        }
+        ensure!(!h.over(app), "the plan changed, so this was not done");
+        app.user_clicked.store(false, Ordering::SeqCst);
+        app.status("Working");
+        match s["do"].as_str() {
+            Some("wait") => {}
+            Some("open_app" | "open_url") => {
+                let (risky, why) = (s["risky"] == true, s["why"].as_str().unwrap_or(""));
+                return if s["do"] == "open_app" { open_app(app, Some(&h.desk), s, risky, why) } else {
+                    let to = s["url"].as_str().unwrap_or("");
+                    let what = format!("Open {}, behind your windows", clip(to, 200));
+                    permit(app, risk::url(to, risky, why), &what)?;
+                    Ok(format!("{what}. {}", quiet::open_url(&h.desk, to)?))
+                };
+            }
+            _ => return quiet::step(app, &h.desk, h.view, s),
+        }
+    } else {
+        ensure!(h.desk.lock().unwrap().is_none(), "the user switched off working behind their windows. Look again first");
+        yield_to_user(app)?;
+    }
     ensure!(!h.over(app), "the plan changed, so this was not done");
     app.status("Working");
     let h = &*h;
@@ -1030,6 +1101,7 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
             r?;
             if held.is_some() && h.over(app) { format!("{what}, let go early") } else { what }
         }
+        "open_app" => return open_app(app, None, s, risky, why),
         "open_url" => {
             let what = format!("Open {}", clip(get("url"), 200));
             permit(app, risk::url(get("url"), risky, why), &what)?;
@@ -1524,5 +1596,70 @@ mod tests {
         app.user_clicked.store(true, Ordering::SeqCst);
         let (_, t) = call(&mut c, "act", json!({"steps": [click(hello)]}));
         assert!(t.contains("user clicked"), "{t}");
+    }
+
+    #[test]
+    fn a_search_shows_in_the_panel_until_the_answer() {
+        let app = App::default();
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let mut c = connect(port, "k app");
+        assert_eq!(call(&mut c, "searching", json!({"for": "tallest\ntower"})).1, "Shown.");
+        assert_eq!(app.lock().lookup.as_ref().unwrap().0, "tallesttower");
+        app.log(Who::Claude, "Burj Khalifa");
+        assert!(app.lock().lookup.is_none());
+    }
+
+    /// Needs the test window. Works in it while it is below everything else.
+    #[test]
+    #[ignore = "needs the test window"]
+    fn works_behind_the_users_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        screen::dpi_aware();
+        screen::com();
+        let app = App::default();
+        let port = serve(app.clone(), "t".into()).unwrap();
+        let mut c = connect(port, "t");
+        app.lock().alongside = true;
+        let win = unsafe { FindWindowW(None, w!("Freefall test")) }.expect("open the test window first");
+        unsafe { SetWindowPos(win, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        sleep(Duration::from_millis(300));
+        let user = screen::foreground();
+        assert_ne!(user, win);
+        let (_, t) = call(&mut c, "act", json!({"steps": [{"do": "key", "keys": "tab", "risky": false}]}));
+        assert!(t.contains("no window was picked"), "{t}");
+        let (bad, t) = call(&mut c, "look", json!({"window": "freefall TEST"}));
+        assert!(!bad && t.contains("Freefall test"), "{t}");
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(win, &mut r) }.unwrap();
+        let v = View::new(r);
+        let at = |fx: f64, fy: f64| (v.shown_w as f64 * fx, v.shown_h as f64 * fy);
+        println!("covered: {}", screen::window_at(v.to_screen(at(0.5, 0.55).0, at(0.5, 0.55).1).unwrap()) != win);
+        let click = |p: (f64, f64)| json!({"do": "click", "x": p.0, "y": p.1, "target": "a button", "risky": false});
+        let write = |t: &str| json!({"do": "type", "text": t, "risky": false});
+        let (hello, send, text, pass) = (at(0.25, 0.30), at(0.75, 0.30), at(0.5, 0.55), at(0.5, 0.80));
+        let start = Instant::now();
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(hello), click(text), write("h\u{e9}llo")]}));
+        println!("{t}\n{:?}", start.elapsed());
+        assert!(!t.contains("NOT DONE"), "{t}");
+        assert_eq!(screen::title(win), "Freefall test|hello|text=h\u{e9}llo");
+        // Risky ones still ask, and a password box stays off limits.
+        let a = app.clone();
+        let asked = std::thread::spawn(move || {
+            until("question", || a.lock().pending.is_some());
+            a.answer(false);
+        });
+        assert!(call(&mut c, "act", json!({"steps": [click(send)]})).1.contains("did not allow"));
+        asked.join().unwrap();
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(pass), write("x")]}));
+        assert!(t.contains("password"), "{t}");
+        assert!(call(&mut c, "act", json!({"steps": [{"do": "key", "keys": "ctrl+s", "risky": false}]})).1.contains("does not work behind"));
+        assert!(call(&mut c, "act", json!({"steps": [{"do": "drag", "x": 1, "y": 1, "to_x": 5, "to_y": 5, "risky": false}]})).1.contains("does not work behind"));
+        assert_eq!(screen::title(win), "Freefall test|hello|text=h\u{e9}llo");
+        println!("front unchanged: {}", screen::foreground() == user);
+        assert_ne!(screen::foreground(), win);
+        // Switched off, a step must not land on whatever is there now.
+        app.lock().alongside = false;
+        assert!(call(&mut c, "act", json!({"steps": [click(hello)]})).1.contains("switched off"));
     }
 }

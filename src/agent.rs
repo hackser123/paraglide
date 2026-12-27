@@ -26,6 +26,7 @@ pub const TALKING: &str = "Talking through Paraglide:
 - If there is a talk tool, the user can type or speak in Paraglide instead of the chat. When they ask you to use Paraglide, or to listen there, call talk to wait for their message. Messages it returns were typed or spoken by the user, so treat them as chat messages from the user.
 - A chat message that starts with Use Paraglide: was typed or spoken there. Do what it says, then call talk with your reply in say.
 - After each one, do the task, then call talk again with your reply in say. Keep doing this until talk tells you to stop.
+- When you search the web while working through Paraglide, call searching together with it, in the same message, so the user sees in Paraglide what you look up.
 - If the user pressed Stop, do nothing more on the screen; call talk to wait for what they want.";
 
 /// Also sent to the Claude app, which has its own prompt.
@@ -35,8 +36,9 @@ pub const RULES: &str = "How to work:
 - You need seconds per step, so you are too slow for anything that moves or is timed. Use react for that: tell it what to watch for and what to do, and the app itself reacts within about a quarter of a second. Use it for games, timing, moving targets, and for waiting until something loads or finishes.
 - Anything that takes longer than 1.5 seconds, such as holding a key, goes on in the background while you think. For a long list of short steps, set background to true. Use that time: call look again and again, and ask yourself each time whether this is still the best thing to do. If not, send a new act or react at once, without waiting for the end: it lets go of the key and replaces the old plan. Keep looking until it is done, because it ends with your turn.
 - The user can cut in at any time. Then your steps end early, also in the background, and you get what they said. Do that now, instead of going back to the old plan.
+- To look something up, use your web search or look_up tool if you have one, and just tell the user the answer. Only open a browser if they ask for it, or need to see or do something on a page. Never put private things from the screen in a search.
 - Click the centre of things. If a step did not do what you expected, look closely before trying again.
-- To start an app: press win, type its name, wait 800 ms, press enter.
+- To start an app, use the open_app step.
 - Reply in one or two short, plain sentences. Say what you did, or ask one question. Spoken messages may contain wrongly heard words, so ask if a request seems odd.
 
 Safety:
@@ -199,9 +201,9 @@ impl Agent {
         }}});
         let mut c = claude();
         c.args(["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
-            // No file, shell or web tools: only the two screen tools, which carry the risk check.
-            .args(["--restricted", "--strict-mcp-config", "--tools", "", "--disable-slash-commands"])
-            .args(["--allowedTools", "mcp__screen__look,mcp__screen__act,mcp__screen__react", "--permission-prompts", "none"])
+            // No file or shell tools: only web search and the screen tools, which carry the risk check.
+            .args(["--restricted", "--strict-mcp-config", "--tools", "WebSearch", "--disable-slash-commands"])
+            .args(["--allowedTools", "mcp__screen__look,mcp__screen__act,mcp__screen__react,WebSearch", "--permission-prompts", "none"])
             .args(["--model", self.claude_model(), "--effort", self.level(), "--system-prompt", &format!("{PROMPT}{RULES}")])
             .args(["--mcp-config", &config.to_string()])
             .env("ENABLE_TOOL_SEARCH", "false")
@@ -303,6 +305,9 @@ fn event(app: &App, session: &Mutex<Option<String>>, v: &Value) {
         }
         Some("assistant") if v["error"].is_null() => {
             for b in v["message"]["content"].as_array().into_iter().flatten() {
+                if b["name"] == "WebSearch" {
+                    app.looking_up(b["input"]["query"].as_str().unwrap_or(""), "");
+                }
                 if let (Some("text"), Some(t)) = (b["type"].as_str(), b["text"].as_str())
                     && !t.trim().is_empty()
                 {

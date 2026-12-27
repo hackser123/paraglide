@@ -92,6 +92,8 @@ fn settings_path() -> PathBuf {
 enum Bubble {
     Ask(String, String),
     Heard(String),
+    /// What is looked up on the web, and the sites found.
+    Look(String, String),
     Say(Who, String),
 }
 
@@ -211,6 +213,7 @@ impl Panel {
             s.ask_everything = saved["ask_everything"].as_bool().unwrap_or(false);
             s.always_welcome = saved["always_allow"].as_bool().unwrap_or(false);
             s.no_stops = !saved["stop_if_risky"].as_bool().unwrap_or(true);
+            s.alongside = saved["alongside"].as_bool().unwrap_or(false);
             s.auto_send = saved["send_spoken"].as_bool().unwrap_or(true);
             s.talk_keys = talk_keys.clone();
             s.brain = agent.brain;
@@ -294,7 +297,7 @@ impl Panel {
             "text": self.set.text, "back": self.set.back, "speed": self.set.speed, "aloud": self.set.aloud,
             "model": self.agent.models[0], "chatgpt_model": self.agent.models[1], "ollama_model": self.agent.models[2], "brain": self.agent.brain.name(), "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "always_allow": s.always_welcome, "send_spoken": s.auto_send, "via_app": in_app[0], "chatgpt_app": in_app[1],
             "speaker": *sound::SPEAKER.lock().unwrap(),
-            "effort": self.set.effort.map(|e| EFFORT[e].0), "speed_mode": self.agent.quick, "talk_keys": s.talk_keys
+            "effort": self.set.effort.map(|e| EFFORT[e].0), "speed_mode": self.agent.quick, "talk_keys": s.talk_keys, "alongside": s.alongside
         });
         let _ = std::fs::write(settings_path(), v.to_string());
     }
@@ -888,6 +891,11 @@ impl Panel {
             motion::switch(ui, &mut s.always_welcome, "Always let Claude use this PC", true).on_hover_text("New chats can see your screen and use the mouse and keyboard without asking first. After Stop it still asks");
         });
         ui.horizontal(|ui| {
+            let mut s = self.app.lock();
+            let tip = "It works in a window behind yours, without your mouse or keyboard, so you can go on with something else. Buttons, text boxes and scrolling work in most apps. Games, dragging and shortcuts do not";
+            motion::switch(ui, &mut s.alongside, "Work while I use the PC", true).on_hover_text(tip);
+        });
+        ui.horizontal(|ui| {
             if motion::button(ui, "New chat", false, false).clicked() {
                 self.agent.new_chat();
                 self.app.lock().caption = None;
@@ -1128,14 +1136,14 @@ impl eframe::App for Panel {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let (status, busy, listening, need_login, heard, pending, caption, doing) = {
+        let (status, busy, listening, need_login, heard, pending, caption, doing, lookup) = {
             let s = self.app.lock();
             let p = s.pending.as_ref().map(|p| (p.what.clone(), p.why.clone()));
             let c = s.caption.clone().filter(|(_, t, at)| at.elapsed().as_secs() < 8 + t.len() as u64 / 12);
             let d = s.log.last().filter(|(w, _)| *w == Who::Action).map(|(_, t)| t.clone());
             let by_app = !s.busy && s.app_active();
             let status = if s.busy || by_app || p.is_some() || s.status == "Stopped" { s.status.clone() } else { "Ready".into() };
-            (status, s.busy || by_app, s.listening, s.need_login && !by_app && !s.via_app, s.heard.clone(), p, c, d)
+            (status, s.busy || by_app, s.listening, s.need_login && !by_app && !s.via_app, s.heard.clone(), p, c, d, s.lookup.clone().filter(|_| s.busy || by_app))
         };
         self.refresh_glass(&ctx);
         let glass = Glass { picture: self.glass.as_ref().map(|g| g.id()), covers: self.covers, light: self.light.clone() };
@@ -1147,10 +1155,12 @@ impl eframe::App for Panel {
             Some(Bubble::Ask(what, why))
         } else if !heard.is_empty() {
             Some(Bubble::Heard(clip(&heard, 200)))
+        } else if let Some((what, sites)) = lookup {
+            Some(Bubble::Look(clip(&what, 160), sites))
         } else {
             caption.map(|(who, text, _)| Bubble::Say(who, text))
         };
-        let (bubble, clear) = self.bubble.step(&ctx, want, |a, b| a == b || matches!((a, b), (Bubble::Heard(_), Bubble::Heard(_))));
+        let (bubble, clear) = self.bubble.step(&ctx, want, |a, b| a == b || matches!((a, b), (Bubble::Heard(_), Bubble::Heard(_)) | (Bubble::Look(..), Bubble::Look(..))));
         let joining = motion::fade(&ctx, ui.scope_id().with("joining"), need_login);
         let opened = motion::fade(&ctx, ui.scope_id().with("opened"), self.open);
         let menu = motion::fade(&ctx, ui.scope_id().with("menu"), self.settings);
@@ -1253,6 +1263,29 @@ impl eframe::App for Panel {
                         if icon(ui, Icon::Close, Color32::from_white_alpha(35), WHITE, "Forget what I said") {
                             self.forget();
                         }
+                    });
+                }),
+                Some(Bubble::Look(what, sites)) => glass.card(ui, "look", DARK, 16, PAD, clear, |ui| {
+                    let line = ui.painter().layout_no_wrap(what.clone(), FontId::proportional(12.5), WHITE);
+                    ui.set_width((line.size().x + 34.0).clamp(130.0, WIDE - 26.0));
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(21.0, 21.0), Sense::hover());
+                        // The magnifying glass moves in a small circle while it searches.
+                        let turn = Vec2::angled(ui.input(|i| i.time) as f32 * 3.5) * 1.3;
+                        let (p, c) = (ui.painter(), rect.center());
+                        p.circle_filled(c, 10.0, CORAL);
+                        p.circle_stroke(c + turn + vec2(-1.2, -1.2), 3.7, Stroke::new(1.6, WHITE));
+                        p.line_segment([c + turn + vec2(1.6, 1.6), c + turn + vec2(4.8, 4.8)], Stroke::new(1.8, WHITE));
+                        ui.ctx().request_repaint();
+                        let room = ui.available_width();
+                        ui.vertical(|ui| {
+                            ui.set_width(room);
+                            ui.label(RichText::new("Looking up").small().color(SOFT));
+                            ui.add(egui::Label::new(RichText::new(what).size(12.5).color(WHITE)).wrap());
+                            if !sites.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(sites).small().color(SOFT)).truncate());
+                            }
+                        });
                     });
                 }),
                 Some(Bubble::Say(who, text)) => {

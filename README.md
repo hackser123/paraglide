@@ -89,6 +89,10 @@ It never types into password boxes. These checks are in the app, so Claude canno
 
 Untick **Stop if risky** under **...** to switch these questions off. Claude can then send, buy, install and delete without you pressing Approve. This also applies to ChatGPT and Ollama. It still never types passwords, and a new chat still asks once before it may use the computer. Only you can change this setting.
 
+**Look things up:** Claude and ChatGPT use their own web search, so no browser opens. What they search for shows in a small card, with the sites found if ChatGPT says so. In the Claude app, web search has to be on in that chat. Models in Ollama look in Wikipedia.
+
+**Work while I use the PC:** turn this on under **...** and the AI works in a window behind yours, without your mouse and keyboard and without taking the front. It clicks, types and scrolls through what Windows offers to screen readers, so it depends on the app. Dragging, hovering, holding keys, shortcuts and games do not work that way; turn it off for those. A window it opens can show for a moment before it goes behind yours. Risky steps still ask, and Escape twice still stops it.
+
 Turn on **Always let Claude use this PC** to skip the question each new chat asks first. Any Claude chat that uses Paraglide can then see your screen and use the mouse and keyboard. After you press Stop, it still asks. The ChatGPT app always asks.
 
 ## Voice

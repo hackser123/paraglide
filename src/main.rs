@@ -9,6 +9,7 @@ mod link;
 mod motion;
 mod pointer;
 mod push;
+mod quiet;
 mod react;
 mod risk;
 mod screen;
@@ -100,6 +101,10 @@ fn demo(app: App) {
             app.log(Who::Claude, "Yes, I can hear you");
             app.lock().busy = true;
             app.status("Working");
+        }
+        Ok("lookup") => {
+            app.lock().busy = true;
+            app.looking_up("2026 FIFA World Cup final winner", "fifa.com, bbc.com");
         }
         Ok("heard") => app.lock().heard = "Working out what you said...".into(),
         Ok("level") => {

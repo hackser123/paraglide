@@ -24,6 +24,8 @@ pub struct State {
     pub log: Vec<(Who, String)>,
     /// The bubble on screen, and when it appeared.
     pub caption: Option<(Who, String, Instant)>,
+    /// What is being looked up on the web, and the sites that were found.
+    pub lookup: Option<(String, String)>,
     pub status: String,
     pub pending: Option<Pending>,
     pub draft: String,
@@ -67,6 +69,8 @@ pub struct State {
     pub always_welcome: bool,
     /// The user switched off the stops for risky steps. Only the panel can set this.
     pub no_stops: bool,
+    /// The user uses the computer as well, so work in a window behind theirs.
+    pub alongside: bool,
     pub auto_send: bool,
     /// The offline recognizer is in use. It mishears, so its text waits in the box.
     pub unsure: bool,
@@ -116,6 +120,26 @@ pub struct Shared {
 
 pub type App = Arc<Shared>;
 
+/// "**[Spain won](https://...)**" becomes "Spain won". The panel shows and reads out plain text.
+fn without_links(t: &str) -> String {
+    let (mut out, mut rest) = (String::new(), t);
+    while let Some(i) = rest.find("](http") {
+        let Some(end) = rest[i..].find(')') else { break };
+        let from = rest[..i].rfind('[').unwrap_or(i);
+        out += &rest[..from];
+        out += rest[from..i].trim_start_matches('[');
+        rest = &rest[i + end + 1..];
+    }
+    (out + rest).replace("**", "")
+}
+
+#[cfg(test)]
+#[test]
+fn links_become_plain_text() {
+    assert_eq!(without_links("**[Spain won](https://a.b/c)**, 1-0. [x] (y)"), "Spain won, 1-0. [x] (y)");
+    assert_eq!(without_links("a [b](http://c"), "a [b](http://c");
+}
+
 impl Shared {
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -126,14 +150,26 @@ impl Shared {
         }
     }
     pub fn log(&self, who: Who, text: impl Into<String>) {
-        let text = text.into();
+        let text = if who == Who::Claude { without_links(&text.into()) } else { text.into() };
         let mut s = self.lock();
+        if who == Who::Claude {
+            s.lookup = None;
+        }
         if who != Who::Action {
             s.caption = Some((who, text.clone(), Instant::now()));
         }
         s.log.push((who, text));
         drop(s);
         self.repaint();
+    }
+    /// Shows what is being looked up. `sites` are added once they are known.
+    pub fn looking_up(&self, what: &str, sites: &str) {
+        let what = what.trim();
+        {
+            let mut s = self.lock();
+            s.lookup = (!what.is_empty()).then(|| (what.into(), sites.into()));
+        }
+        self.status("Looking it up");
     }
     pub fn status(&self, text: impl Into<String>) {
         self.lock().status = text.into();

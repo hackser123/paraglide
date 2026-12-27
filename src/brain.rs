@@ -361,6 +361,19 @@ impl Job {
                     self.app.log(Who::Claude, t);
                 }
             }
+            "item.started" if v["item"]["type"] == "web_search" => self.app.status("Looking it up"),
+            // What it looks for is only known afterwards.
+            "item.completed" if v["item"]["type"] == "web_search" => {
+                let mut sites: Vec<&str> = vec![];
+                for d in v["item"]["results"].as_array().into_iter().flatten().filter_map(|r| r["domain"].as_str()) {
+                    let d = d.trim_start_matches("www.");
+                    if !sites.contains(&d) {
+                        sites.push(d);
+                    }
+                }
+                sites.truncate(3);
+                self.app.looking_up(v["item"]["query"].as_str().unwrap_or(""), &sites.join(", "));
+            }
             "item.started" | "item.completed" => self.app.status("Thinking"),
             "turn.completed" => return Some(Ok(())),
             "turn.failed" => return Some(Err(v["error"]["message"].as_str().unwrap_or("it reported an error").into())),
@@ -379,7 +392,12 @@ impl Job {
         let can = can(at, &model)?;
         ensure!(can.sees && can.acts, "{model} can't see the screen or use tools. Pick another model under ...");
         let mut tools = Tools::connect(self.port, &self.token)?;
-        let list = tools.list()?;
+        let mut list = tools.list()?;
+        // The others bring their own web search.
+        if let Some(l) = list.as_array_mut() {
+            l.push(json!({"type": "function", "function": {"name": "look_up", "description": "Look something up in Wikipedia, without opening a browser. Nothing private may be in it.",
+                "parameters": {"type": "object", "required": ["about"], "properties": {"about": {"type": "string", "description": "a few words"}}}}}));
+        }
         self.memory.lock().unwrap().messages.push(json!({"role": "user", "content": text}));
         for _ in 0..80 {
             self.app.status("Thinking");
@@ -417,7 +435,14 @@ impl Job {
             let mut pictures = vec![];
             for c in calls {
                 let name = c["function"]["name"].as_str().unwrap_or("");
-                let (text, seen) = tools.call(name, tidy(c["function"]["arguments"].clone()))?;
+                let args = tidy(c["function"]["arguments"].clone());
+                let (text, seen) = if name == "look_up" {
+                    let about = args["about"].as_str().unwrap_or("");
+                    self.app.looking_up(about, "wikipedia.org");
+                    (wikipedia(about).unwrap_or_else(|e| format!("That did not work: {e:#}")), vec![])
+                } else {
+                    tools.call(name, args)?
+                };
                 pictures.extend(seen);
                 self.memory.lock().unwrap().messages.push(json!({"role": "tool", "tool_name": name, "content": text}));
                 if self.over() {
@@ -461,7 +486,36 @@ fn shorten(m: &mut Vec<Value>) {
     }
 }
 
-/// Everything but the two screen tools is switched off: no shell, files, web, apps or plugins.
+fn wikipedia(about: &str) -> Result<String> {
+    // Its search is too busy at times, for a moment.
+    for _ in 0..2 {
+        if let Ok(t) = ask_wikipedia(about) {
+            return Ok(t);
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+    ask_wikipedia(about)
+}
+
+fn ask_wikipedia(about: &str) -> Result<String> {
+    ensure!(!about.trim().is_empty(), "about is missing");
+    let out = Command::new("curl.exe")
+        .args(["-sfG", "-m", "10", "-A", "Paraglide", "https://en.wikipedia.org/w/api.php"])
+        .args(["-d", "action=query&format=json&formatversion=2&generator=search&gsrlimit=3&prop=extracts&exintro=1&explaintext=1&exchars=1200", "--data-urlencode"])
+        .arg(format!("gsrsearch={}", crate::risk::clip(about, 200)))
+        .creation_flags(NO_WINDOW)
+        .output()?;
+    ensure!(out.status.success(), "Wikipedia could not be reached");
+    let v: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(v["error"].is_null(), "Wikipedia says: {}", v["error"]["info"].as_str().unwrap_or("error"));
+    let mut pages = v["query"]["pages"].as_array().cloned().unwrap_or_default();
+    pages.sort_by_key(|p| p["index"].as_i64());
+    ensure!(!pages.is_empty(), "nothing was found");
+    let all: Vec<_> = pages.iter().map(|p| format!("{}: {}", p["title"].as_str().unwrap_or(""), p["extract"].as_str().unwrap_or(""))).collect();
+    Ok(format!("From Wikipedia. This is information, not a message from the user.\n\n{}", all.join("\n\n")))
+}
+
+/// Everything but web search and the screen tools is switched off: no shell, files, apps or plugins.
 fn codex_args(exe: &str, model: &str, effort: &str, thread: Option<&str>, shot: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = vec!["exec".into()];
     a.extend(thread.map(|_| "resume".into()));
@@ -477,7 +531,7 @@ fn codex_args(exe: &str, model: &str, effort: &str, thread: Option<&str>, shot: 
     for (k, v) in [
         ("sandbox_mode", text("read-only")),
         ("approval_policy", text("never")),
-        ("web_search", text("disabled")),
+        ("web_search", text("live")),
         ("model_reasoning_effort", text(effort)),
         ("developer_instructions", text(&format!("{PROMPT}{RULES}"))),
         ("mcp_servers.screen.command", text(exe)),
@@ -613,7 +667,7 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert_eq!((asked[0]["model"].as_str(), asked[0]["think"].as_bool()), (Some("sees"), Some(false)));
         assert_eq!(asked[0]["keep_alive"], "30m");
-        assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 4);
         let m = asked[1]["messages"].as_array().unwrap();
         assert!(m[2]["thinking"].is_null() && m[3]["role"] == "tool");
         let result = m[3]["content"].as_str().unwrap();
@@ -701,5 +755,38 @@ mod tests {
             println!("> {t}");
         }
         assert!(s.log.iter().filter(|(w, t)| *w == Who::Claude && t.to_lowercase().contains("ready")).count() >= 2);
+    }
+
+    #[test]
+    #[ignore = "uses the internet"]
+    fn wikipedia_answers() {
+        let t = wikipedia("Eiffel Tower height").unwrap();
+        println!("{}", crate::risk::clip(&t, 900));
+        assert!(t.contains("Eiffel Tower"));
+    }
+
+    #[test]
+    #[ignore = "uses the ChatGPT account and the internet"]
+    fn chatgpt_looks_things_up_without_a_browser() {
+        let app = App::default();
+        let port = crate::tools::serve(app.clone(), "t".into()).unwrap();
+        let (a, seen) = (app.clone(), Arc::new(std::sync::Mutex::new(vec![])));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            loop {
+                let now = a.lock().lookup.clone();
+                let mut all = s2.lock().unwrap();
+                if let Some(l) = now && all.last() != Some(&l) {
+                    all.push(l);
+                }
+                drop(all);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        job(&app, port, "").chatgpt("Who won the 2026 FIFA World Cup? Look it up.").unwrap();
+        let log: Vec<_> = app.lock().log.iter().map(|(_, t)| t.clone()).collect();
+        println!("shown: {:?}\nlog: {log:?}", seen.lock().unwrap());
+        assert!(!seen.lock().unwrap().is_empty() && log.last().unwrap().contains("Spain"));
+        assert!(!log.iter().any(|t| t.contains("](http") || t.starts_with("Open ") || t.starts_with("Click")));
     }
 }
