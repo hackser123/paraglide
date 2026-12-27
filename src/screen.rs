@@ -1,5 +1,6 @@
 //! Seeing the screen, and moving the mouse and keyboard.
 
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use crate::react::Picture;
 use crate::risk::{Control, Kind};
 use anyhow::{Context, Result, bail, ensure};
@@ -179,6 +180,11 @@ pub fn is_ours(w: HWND) -> bool {
 pub fn window_at(p: POINT) -> HWND {
     unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) }
 }
+pub fn window_rect(w: HWND) -> RECT {
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(w, &mut r) };
+    r
+}
 pub fn foreground() -> HWND {
     unsafe { GetForegroundWindow() }
 }
@@ -191,6 +197,8 @@ pub fn activate(w: HWND) {
 pub fn may_activate() {
     const UNUSED: u16 = 0xE8;
     let _ = send(&[keyboard(UNUSED, 0, KEYBD_EVENT_FLAGS(0)), keyboard(UNUSED, 0, KEYEVENTF_KEYUP)]);
+    #[cfg(test)]
+    TIMES.fetch_sub(1, Relaxed);
 }
 pub fn class(w: HWND) -> String {
     let mut buf = [0u16; 200];
@@ -401,8 +409,45 @@ pub fn move_to(p: POINT) -> Result<()> {
     unsafe { SetCursorPos(p.x, p.y) }.context("could not move the mouse")
 }
 
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetTickCount() -> u32;
+}
+/// When the real mouse or keyboard was used last, by us and by the user.
+static SENT: AtomicU32 = AtomicU32::new(0);
+static TOUCHED: AtomicU32 = AtomicU32::new(0);
+/// How often we used them, and a user that is always busy.
+#[cfg(test)]
+pub static TIMES: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+pub static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes when the user last did something. Windows only knows the last input, whoever it was from.
+fn touched() -> u32 {
+    let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    let _ = unsafe { GetLastInputInfo(&mut i) };
+    if i.dwTime.wrapping_sub(SENT.load(Relaxed)) as i32 > 40 {
+        TOUCHED.store(i.dwTime, Relaxed);
+    }
+    TOUCHED.load(Relaxed)
+}
+
+/// How long the user has not touched the mouse or keyboard.
+pub fn user_idle() -> Duration {
+    #[cfg(test)]
+    if BUSY.load(Relaxed) {
+        return Duration::from_secs(1);
+    }
+    let last = touched();
+    Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(last) as u64)
+}
+
 fn send(inputs: &[INPUT]) -> Result<()> {
+    touched();
     let n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    SENT.store(unsafe { GetTickCount() }, Relaxed);
+    #[cfg(test)]
+    TIMES.fetch_add(1, Relaxed);
     ensure!(n as usize == inputs.len(), "Windows blocked the input. The window may be running as administrator.");
     Ok(())
 }

@@ -893,7 +893,7 @@ impl Panel {
         });
         ui.horizontal(|ui| {
             let mut s = self.app.lock();
-            let tip = "It works in a window behind yours, without your mouse or keyboard, so you can go on with something else. Buttons, text boxes and scrolling work in most apps. Games, dragging and shortcuts do not";
+            let tip = "Your clicks and typing no longer stop it. It has its own clicks, so your mouse stays yours. For games, dragging and shortcuts it borrows your mouse or keyboard for a moment. Stop and Escape twice still work";
             motion::switch(ui, &mut s.alongside, "Work while I use the PC", true).on_hover_text(tip);
         });
         ui.horizontal(|ui| {

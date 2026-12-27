@@ -31,6 +31,12 @@ struct Hands {
     now: Now,
     /// The window it works in while the user does other things.
     desk: quiet::Desk,
+    /// The window its last step was in, while the user uses the same screen.
+    aim: quiet::Desk,
+    /// The windows in the last screenshot, for the same.
+    shown: quiet::Shown,
+    /// Apps that only take the real mouse and keyboard.
+    real: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 type Now = Arc<Mutex<Option<(String, Instant)>>>;
@@ -86,7 +92,7 @@ fn end_job(app: &App, h: &mut Hands) -> Vec<String> {
 /// Runs `work` in the background and returns soon, with a screenshot. What is done by then is simply reported.
 fn background(app: &App, h: &mut Hands, conn: &Conn, work: impl FnOnce(&App, &mut Hands, &mut dyn FnMut(String)) -> Result<String> + Send + 'static) -> Result<Vec<Value>> {
     let (end, news) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(vec![])));
-    let mut own = Hands { view: h.view, monitor: h.monitor, desk: h.desk.clone(), leash: Some((end.clone(), app.turn.load(Ordering::SeqCst))), ..Default::default() };
+    let mut own = Hands { view: h.view, monitor: h.monitor, desk: h.desk.clone(), aim: h.aim.clone(), shown: h.shown.clone(), real: h.real.clone(), leash: Some((end.clone(), app.turn.load(Ordering::SeqCst))), ..Default::default() };
     let now = own.now.clone();
     let (a, n, from_app) = (app.clone(), news.clone(), conn.from_app);
     let thread = std::thread::spawn(move || {
@@ -482,6 +488,7 @@ fn tool_list() -> Value {
                     "url": {"type": "string", "description": "open_url: an http or https link for the default browser"},
                     "ms": {"type": "integer", "description": "wait: up to 10000. key: how long to hold it, up to 10000"},
                     "risky": {"type": "boolean", "description": "true if this step sends, buys, deletes, installs, agrees to, or changes something that is hard to undo"},
+                    "real": {"type": "boolean", "description": "only while the user works alongside you: true uses their mouse or keyboard for a moment, for apps that ignore the step otherwise"},
                     "why": {"type": "string", "description": "when risky: what will happen, in plain words for the user"}
                 }});
     json!([
@@ -608,6 +615,7 @@ fn look(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
     let r = *all.get(h.monitor).with_context(|| format!("there are only {} monitors", all.len()))?;
     let v = View::new(r);
     h.view = Some(v);
+    h.shown = quiet::shown();
     let front = screen::foreground();
     let (jpeg, seen) = screen::photo(r)?;
     h.seen = Some(seen);
@@ -619,7 +627,7 @@ fn look(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
             all.len(),
             v.shown_w,
             v.shown_h
-        ) + &if alongside { format!(". {} Open windows: {}", quiet::HOW, quiet::names()) } else { String::new() }),
+        ) + &if alongside { format!(". {} Open windows: {}", quiet::SHARED, quiet::names()) } else { String::new() }),
         image(&jpeg),
     ])
 }
@@ -792,7 +800,8 @@ impl Rule {
 /// Watches the screen and acts by itself, because asking the model takes seconds.
 /// Every step still passes the same checks as in `act`.
 fn react(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Value>> {
-    ensure!(!app.lock().alongside, "react needs the real mouse and screen, which the user is using. {}", quiet::HOW);
+    let behind = app.lock().alongside && h.desk.lock().unwrap().is_some();
+    ensure!(!behind, "react needs the real mouse and screen. {}", quiet::HOW);
     let v = h.view.context("call look first")?;
     let list = args["rules"].as_array().context("rules is missing")?;
     ensure!((1..=8).contains(&list.len()), "give 1 to 8 rules");
@@ -839,6 +848,12 @@ fn watch(app: &App, h: &mut Hands, v: View, mut rules: Vec<Rule>, time: Duration
             }
             let now = screen::foreground();
             if now != front && !screen::is_ours(now) {
+                if app.lock().alongside {
+                    // The user looks at something else. Go on when this is back.
+                    app.status("Waiting for the window");
+                    sleep(Duration::from_millis(50));
+                    continue 'watch;
+                }
                 break 'watch "Stopped, because another window came to the front.".into();
             }
             if let Err(e) = yield_to_user(app) {
@@ -901,8 +916,9 @@ fn settle(h: &Hands, before: Option<Vec<u8>>) {
 
 /// Lets the user go first: checks whether they clicked somewhere, and waits while they type to us.
 fn yield_to_user(app: &App) -> Result<()> {
+    let clicked = app.user_clicked.swap(false, Ordering::SeqCst);
     ensure!(
-        !app.user_clicked.swap(false, Ordering::SeqCst),
+        !clicked || app.lock().alongside,
         "the user clicked somewhere, so the screen may have changed. Look at the new screenshot before going on"
     );
     // The key they hold could also change what a click or key of ours does.
@@ -1001,7 +1017,11 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
     ensure!(!app.stopped(), "stopped by the user");
     ensure!(!app.spoke.load(Ordering::SeqCst), "the user said something, so this was not done");
     ensure!(!h.over(app), "replaced by a new plan");
-    if app.lock().alongside {
+    let alongside = app.lock().alongside;
+    if alongside && h.desk.lock().unwrap().is_none() {
+        return beside(app, h, s);
+    }
+    if alongside {
         pointer::hide();
         while app.held.load(Ordering::SeqCst) && !h.over(app) {
             app.status("Listening");
@@ -1021,15 +1041,107 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
                     Ok(format!("{what}. {}", quiet::open_url(&h.desk, to)?))
                 };
             }
-            _ => return quiet::step(app, &h.desk, h.view, s),
+            _ => return quiet::step(app, &h.desk, h.view, s, true),
         }
     } else {
         ensure!(h.desk.lock().unwrap().is_none(), "the user switched off working behind their windows. Look again first");
         yield_to_user(app)?;
     }
+    for_real(app, h, s)
+}
+
+/// One step on the screen that the user is using too. It has its own clicks and typing, and takes the
+/// real mouse and keyboard only for what does not work without them.
+fn beside(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
+    app.user_clicked.store(false, Ordering::SeqCst);
+    let kind = s["do"].as_str().unwrap_or("");
+    ensure!(h.view.is_some() || matches!(kind, "wait" | "open_app" | "open_url"), "call look first");
+    if matches!(kind, "wait" | "open_app" | "open_url") {
+        if kind != "wait" {
+            // What comes next is for the window that opens.
+            *h.aim.lock().unwrap() = None;
+            h.shown = Default::default();
+        }
+        return for_real(app, h, s);
+    }
+    app.status("Working");
+    let place = if matches!(kind, "click" | "scroll" | "move" | "drag") {
+        let v = h.view.context("call look first")?;
+        let p = v.to_screen(s["x"].as_f64().context("x is missing")?, s["y"].as_f64().context("y is missing")?)?;
+        let (w, at) = h.shown.at(p).context("there is no window at that spot. Look again")?;
+        Some((p, w, at))
+    } else {
+        None
+    };
+    let target = place.map(|p| p.1).or_else(|| quiet::aimed(&h.aim)).or_else(|| h.shown.front());
+    let process = target.map(screen::process_name).unwrap_or_default();
+    // Reacting has to be fast, and is mostly for games.
+    let real = s["real"] == true || pointer::quick() || h.real.lock().unwrap().contains(&process);
+    let own = !real && match kind {
+        "click" => s["button"] != "middle",
+        "scroll" => true,
+        "type" => quiet::has_box(&h.aim),
+        "key" => s["ms"].is_null() && quiet::has_box(&h.aim) && quiet::takes_key(s["keys"].as_str().unwrap_or("")),
+        _ => false,
+    };
+    if own {
+        if let Some((p, w, at)) = place {
+            pointer::glide(p);
+            if kind == "click" {
+                quiet::aim(&h.aim, w, at);
+                return pointer::pressed(|| quiet::step(app, &h.aim, h.view, s, false));
+            }
+            // Scrolling leaves the text box that was clicked as it is.
+            let once = quiet::Desk::default();
+            quiet::aim(&once, w, at);
+            return quiet::step(app, &once, h.view, s, false);
+        }
+        return quiet::step(app, &h.aim, h.view, s, false);
+    }
+
+    let user = screen::foreground();
+    let busy = target.is_some_and(|t| t != user) && !screen::is_ours(user) && screen::user_idle() < Duration::from_secs(5);
+    yield_to_user(app)?;
+    if let Some((p, w, _)) = place {
+        clear_of_panel(app, p)?;
+        ensure!(screen::window_at(p) == w, "the user has another window over that spot now. Look again, or work behind it with look and window");
+        quiet::aim(&h.aim, w, screen::window_rect(w));
+    } else if let Some(t) = target.filter(|t| *t != user) {
+        // Keys go to the window in front. Do not cut into a word the user is typing.
+        let start = Instant::now();
+        while screen::user_idle() < Duration::from_millis(500) {
+            ensure!(!h.over(app), "the plan changed, so this was not done");
+            ensure!(start.elapsed() < Duration::from_secs(15), "this needs the keyboard, and the user keeps using it. Try again later, or do it with clicks");
+            app.status("Waiting for the keyboard");
+            sleep(Duration::from_millis(30));
+        }
+        screen::may_activate();
+        screen::activate(t);
+        sleep(Duration::from_millis(120));
+        ensure!(screen::foreground() == t, "that window could not be brought to the front");
+    }
+    let done = for_real(app, h, s);
+    if kind == "key" {
+        // It may have opened or switched to something else.
+        if target != Some(screen::foreground()) {
+            *h.aim.lock().unwrap() = None;
+        }
+    }
+    // Give the front back, but not while a menu is open, which would close it.
+    if busy && s["button"] != "right" && target == Some(screen::foreground()) {
+        screen::may_activate();
+        screen::activate(user);
+    }
+    if done.is_ok() && s["real"] == true && !process.is_empty() {
+        h.real.lock().unwrap().insert(process);
+    }
+    done
+}
+
+/// One step with the real mouse and keyboard.
+fn for_real(app: &App, h: &Hands, s: &Value) -> Result<String> {
     ensure!(!h.over(app), "the plan changed, so this was not done");
     app.status("Working");
-    let h = &*h;
     let get = |k: &str| s[k].as_str().unwrap_or("");
     let (risky, why) = (s["risky"].as_bool().unwrap_or(false), get("why"));
     let view = h.view;
@@ -1663,8 +1775,9 @@ mod tests {
         sleep(Duration::from_millis(300));
         let user = screen::foreground();
         assert_ne!(user, win);
-        let (_, t) = call(&mut c, "act", json!({"steps": [{"do": "key", "keys": "tab", "risky": false}]}));
-        assert!(t.contains("no window was picked"), "{t}");
+        // Without a look it does not know where a key would go.
+        let (_, t) = call(&mut c, "act", json!({"steps": [{"do": "key", "keys": "f24", "risky": false}]}));
+        assert!(t.contains("look first"), "{t}");
         let (bad, t) = call(&mut c, "look", json!({"window": "freefall TEST"}));
         assert!(!bad && t.contains("Freefall test"), "{t}");
         let mut r = RECT::default();
@@ -1698,6 +1811,93 @@ mod tests {
         // Switched off, a step must not land on whatever is there now.
         app.lock().alongside = false;
         assert!(call(&mut c, "act", json!({"steps": [click(hello)]})).1.contains("switched off"));
+    }
+
+    /// Needs the test window. The user keeps their mouse, their window and their clicks.
+    #[test]
+    #[ignore = "needs the test window"]
+    fn works_beside_the_user() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        screen::dpi_aware();
+        screen::com();
+        let app = App::default();
+        let port = serve(app.clone(), "t".into()).unwrap();
+        let mut c = connect(port, "t");
+        app.lock().alongside = true;
+        let win = unsafe { FindWindowW(None, w!("Freefall test")) }.expect("open the test window first");
+        let level = |l: HWND| unsafe { SetWindowPos(win, Some(l), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        level(HWND_TOPMOST);
+        sleep(Duration::from_millis(300));
+        let (_, t) = call(&mut c, "look", json!({}));
+        assert!(t.contains("does not stop you"), "{t}");
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(win, &mut r) }.unwrap();
+        let v = View::new(screen::monitors()[0]);
+        let scale = v.shown_w as f64 / v.width as f64;
+        let at = |fx: f64, fy: f64| (((r.left - v.left) as f64 + (r.right - r.left) as f64 * fx) * scale, ((r.top - v.top) as f64 + (r.bottom - r.top) as f64 * fy) * scale);
+        let click = |p: (f64, f64)| json!({"do": "click", "x": p.0, "y": p.1, "target": "a button", "risky": false});
+        let write = |t: &str| json!({"do": "type", "text": t, "risky": false});
+        let (hello, send, text, pass) = (at(0.25, 0.30), at(0.75, 0.30), at(0.5, 0.55), at(0.5, 0.80));
+        let used = || screen::TIMES.load(Ordering::Relaxed);
+        let sent = used();
+        screen::BUSY.store(true, Ordering::Relaxed);
+        // The user clicks all the time, which used to stop it.
+        let (a, end) = (app.clone(), Arc::new(AtomicBool::new(false)));
+        let e = end.clone();
+        let user = std::thread::spawn(move || {
+            while !e.load(Ordering::SeqCst) {
+                a.user_clicked.store(true, Ordering::SeqCst);
+                sleep(Duration::from_millis(3));
+            }
+        });
+        let start = Instant::now();
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(hello), click(text), write("one")]}));
+        println!("{t}\n{:?}", start.elapsed());
+        assert!(!t.contains("NOT DONE"), "{t}");
+        assert_eq!(screen::title(win), "Freefall test|hello|text=one");
+        // The user puts their windows over it.
+        let before = quiet::shown();
+        level(HWND_NOTOPMOST);
+        level(HWND_BOTTOM);
+        sleep(Duration::from_millis(200));
+        // This act belongs to the screenshot from before, where the window was on top.
+        let p = v.to_screen(text.0, text.1).unwrap();
+        println!("covered now: {}", screen::window_at(p) != win);
+        // Checked first, so that nothing is ever sent to a window of the user's.
+        assert!(before.at(p).unwrap().0 == win, "it would go to {}", screen::title(before.at(p).unwrap().0));
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(text), write(" two")]}));
+        println!("{t}");
+        assert!(screen::title(win).ends_with("text=one two"), "{} {t}", screen::title(win));
+        // Not one real click or key, and nothing taken to the front.
+        assert_eq!(used(), sent);
+        assert_ne!(screen::foreground(), win);
+        level(HWND_TOPMOST);
+        sleep(Duration::from_millis(200));
+        call(&mut c, "look", json!({}));
+        // Risky ones still ask, and a password box stays off limits.
+        let a = app.clone();
+        let asked = std::thread::spawn(move || {
+            until("question", || a.lock().pending.is_some());
+            a.answer(false);
+        });
+        assert!(call(&mut c, "act", json!({"steps": [click(send)]})).1.contains("did not allow"));
+        asked.join().unwrap();
+        assert!(call(&mut c, "act", json!({"steps": [click(pass), write("x")]})).1.contains("password"));
+        // With the real mouse, when it asks for that. Not in the middle of what the user does.
+        if std::env::var_os("PARAGLIDE_REAL").is_some() {
+            let mine = screen::cursor();
+            let mut step = click(hello);
+            step["real"] = json!(true);
+            let (_, t) = call(&mut c, "act", json!({"steps": [step]}));
+            println!("{t}\nmouse {mine:?}, then {:?}", screen::cursor());
+            assert!(!t.contains("NOT DONE") && used() != sent, "{t}");
+        }
+        // Stop still stops.
+        end.store(true, Ordering::SeqCst);
+        user.join().unwrap();
+        app.halt();
+        assert!(call(&mut c, "act", json!({"steps": [click(hello)]})).0);
     }
 
     #[test]
