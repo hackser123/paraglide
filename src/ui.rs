@@ -1213,6 +1213,19 @@ impl eframe::App for Panel {
                 inside.rect_filled(egui::Rect::from_center_size(b.center(), Vec2::splat(6.0 * stop)), 1.0, WHITE.gamma_multiply(stop));
             }
 
+            let drawn = crate::draw::showing();
+            if drawn {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            let drawn = motion::fade(&ctx, ui.scope_id().with("drawn"), drawn);
+            ui.add_space(4.0 * drawn);
+            glass.card(ui, "drawn", DARK, 14, Margin::symmetric(5, 4), drawn, |ui| {
+                ui.set_width(92.0);
+                if motion::button(ui, "Clear drawing", false, false).on_hover_text("Take the AI's drawing off the screen").clicked() {
+                    crate::draw::clear();
+                }
+            });
+
             ui.add_space(4.0 * joining);
             glass.card(ui, "login", DARK, 16, PAD, joining, |ui| {
                 ui.set_width(180.0);

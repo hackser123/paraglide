@@ -93,6 +93,8 @@ Untick **Stop if risky** under **...** to switch these questions off. Claude can
 
 **Work while I use the PC:** turn this on under **...** and the AI works in a window behind yours, without your mouse and keyboard and without taking the front. It clicks, types and scrolls through what Windows offers to screen readers, so it depends on the app. Dragging, hovering, holding keys, shortcuts and games do not work that way; turn it off for those. A window it opens can show for a moment before it goes behind yours. Risky steps still ask, and Escape twice still stops it.
 
+**Drawing:** ask it to show or explain something, or to draw a picture, and it draws on top of your screen: arrows, circles, boxes, highlights, lines and labels. Clicks go through the drawing and nothing in your apps changes. It fades by itself, 20 seconds later unless the AI chose another time. **Clear drawing** below the icon, or Escape twice, takes it away at once. It does not follow when you scroll.
+
 Turn on **Always let Claude use this PC** to skip the question each new chat asks first. Any Claude chat that uses Paraglide can then see your screen and use the mouse and keyboard. After you press Stop, it still asks. The ChatGPT app always asks.
 
 ## Voice

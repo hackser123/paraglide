@@ -4,6 +4,7 @@ mod agent;
 mod blur;
 mod brain;
 mod chat;
+mod draw;
 mod glass;
 mod link;
 mod motion;
@@ -53,6 +54,7 @@ fn main() -> anyhow::Result<()> {
         link::announce(port, &token);
     }
     pointer::start();
+    draw::start();
     watch_user(app.clone());
     if !sample {
         watch_sign_in(app.clone());
@@ -106,6 +108,22 @@ fn demo(app: App) {
             app.lock().busy = true;
             app.looking_up("2026 FIFA World Cup final winner", "fifa.com, bbc.com");
         }
+        Ok("draw") => {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(1700));
+                let v = screen::View::new(screen::monitors()[0]);
+                let _ = draw::add(&serde_json::json!({"seconds": 5, "shapes": [
+                    {"shape": "circle", "points": [[330, 250], [450, 320]], "colour": "red", "text": "This one"},
+                    {"shape": "arrow", "points": [[600, 420], [540, 330], [460, 290]], "text": "Click here first"},
+                    {"shape": "box", "points": [[700, 260], [900, 340]], "colour": "blue"},
+                    {"shape": "highlight", "points": [[710, 290], [890, 312]]},
+                    {"shape": "circle", "points": [[760, 420], [880, 540]], "colour": "yellow", "fill": true},
+                    {"shape": "circle", "points": [[790, 455], [800, 470]], "colour": "black", "fill": true},
+                    {"shape": "circle", "points": [[840, 455], [850, 470]], "colour": "black", "fill": true},
+                    {"shape": "path", "points": [[790, 495], [820, 515], [850, 495]], "colour": "black"}
+                ]}), v);
+            });
+        }
         Ok("heard") => app.lock().heard = "Working out what you said...".into(),
         Ok("level") => {
             std::thread::spawn(move || {
@@ -145,8 +163,9 @@ fn watch_user(app: App) {
         for tick in 0u64.. {
             std::thread::sleep(Duration::from_millis(30));
             if screen::escape_pressed() && !app.injecting.load(Ordering::SeqCst) {
-                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) && (app.app_active() || app.lock().busy) {
-                    app.halt();
+                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) && (app.app_active() || app.lock().busy || draw::showing()) {
+                    // With nothing going on, it only takes the drawing away.
+                    if app.app_active() || app.lock().busy { app.halt() } else { draw::clear() }
                     last = None;
                 } else {
                     last = Some(Instant::now());

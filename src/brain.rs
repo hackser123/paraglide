@@ -667,7 +667,7 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert_eq!((asked[0]["model"].as_str(), asked[0]["think"].as_bool()), (Some("sees"), Some(false)));
         assert_eq!(asked[0]["keep_alive"], "30m");
-        assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 5);
         let m = asked[1]["messages"].as_array().unwrap();
         assert!(m[2]["thinking"].is_null() && m[3]["role"] == "tool");
         let result = m[3]["content"].as_str().unwrap();
@@ -788,5 +788,22 @@ mod tests {
         println!("shown: {:?}\nlog: {log:?}", seen.lock().unwrap());
         assert!(!seen.lock().unwrap().is_empty() && log.last().unwrap().contains("Spain"));
         assert!(!log.iter().any(|t| t.contains("](http") || t.starts_with("Open ") || t.starts_with("Click")));
+    }
+
+    #[test]
+    #[ignore = "uses the ChatGPT account and draws on the real screen"]
+    fn chatgpt_draws_on_the_screen() {
+        crate::screen::dpi_aware();
+        crate::screen::com();
+        crate::draw::start();
+        let app = App::default();
+        let port = crate::tools::serve(app.clone(), "t".into()).unwrap();
+        job(&app, port, "").chatgpt("Circle the taskbar at the bottom of my main screen and point an arrow at it that says Taskbar. Then draw a small cat in the middle of the screen.").unwrap();
+        let log: Vec<_> = app.lock().log.iter().map(|(_, t)| t.clone()).collect();
+        println!("log: {log:?}");
+        let v = crate::screen::View::new(crate::screen::monitors()[0]);
+        std::fs::write(std::env::temp_dir().join("chatgpt-drew.jpg"), crate::draw::picture(v).unwrap()).unwrap();
+        assert!(crate::draw::showing() && log.iter().any(|t| t == "Drew on the screen"));
+        assert!(!log.iter().any(|t| t.starts_with("Click") || t.starts_with("Open") || t.starts_with("Type")));
     }
 }

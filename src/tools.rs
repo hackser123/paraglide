@@ -1,7 +1,7 @@
 //! The two tools Claude gets, served over MCP. Every action passes the risk check here.
 
 use crate::brain::Brain;
-use crate::{pointer, quiet};
+use crate::{draw, pointer, quiet};
 use crate::react::{self, Picture};
 use crate::risk::{self, Control, Verdict, clip};
 use crate::screen::{self, View};
@@ -320,10 +320,10 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
     let args = &msg["params"]["arguments"];
     let name = msg["params"]["name"].as_str();
     let mut news = vec![];
-    if name != Some("look") || args["stop"] == true || app.stopped() {
+    if !matches!(name, Some("look" | "draw")) || args["stop"] == true || app.stopped() {
         news = end_job(app, &mut h);
     }
-    // Looking is fine while something runs in the background.
+    // Looking and drawing are fine while something runs in the background.
     let _acting = (h.job.is_none()).then(|| app.acting.lock().unwrap_or_else(|e| e.into_inner()));
     let result = admit(app, conn);
     // The background needs this to act.
@@ -335,6 +335,7 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
         }
         Some("act") => act(app, &mut h, conn, args),
         Some("react") => react(app, &mut h, conn, args),
+        Some("draw") => sketch(app, &mut h, args),
         _ => Err(anyhow!("unknown tool")),
     });
     if app.spoke.swap(false, Ordering::SeqCst) {
@@ -522,8 +523,42 @@ fn tool_list() -> Value {
                 "until": {"type": "string", "enum": ["all", "any"], "description": "any: end as soon as one rule is used up"},
                 "ms": {"type": "integer", "description": "how long to watch, up to 60000. Default 10000"}
             }}
+        },
+        {
+            "name": "draw",
+            "description": "Draw on top of the user's screen, to point something out, explain, or draw a picture for them. Clicks go through it and nothing in the apps changes. Shapes are drawn one after the other, later ones on top. Points are pixels in the latest full screenshot. Returns how it looks.",
+            "inputSchema": {"type": "object", "properties": {
+                "shapes": {"type": "array", "maxItems": 60, "items": {"type": "object", "required": ["shape", "points"], "properties": {
+                    "shape": {"type": "string", "enum": ["arrow", "line", "circle", "box", "highlight", "path", "text"], "description": "path is a smooth line through all points; make the last point the same as the first to close it"},
+                    "points": {"type": "array", "minItems": 1, "maxItems": 400, "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "description": "[x, y] each. arrow: from the start to the tip, with points between for a curve. circle, box and highlight: two opposite corners around it. text: the middle of the label"},
+                    "text": {"type": "string", "description": "a short label. Next to the shape, or at the start of an arrow"},
+                    "colour": {"type": "string", "description": "a name such as red, or '#ff8800'"},
+                    "width": {"type": "number", "description": "of the line. Default 4"},
+                    "size": {"type": "number", "description": "height of the letters. Default 17"},
+                    "fill": {"type": "boolean", "description": "circle, box and path: fill the inside too"}
+                }}},
+                "seconds": {"type": "number", "description": "how long it stays, up to 600. Default 20. Longer if the user has to follow it or asked for a picture"},
+                "clear": {"type": "boolean", "description": "true takes away what was drawn before"}
+            }}
         }
     ])
+}
+
+fn sketch(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
+    ensure!(h.desk.lock().unwrap().is_none(), "you work in a window behind the user's, so they would not see what the drawing is about. Call look with monitor 0 first");
+    let v = match h.view {
+        Some(v) => v,
+        // Nothing to place, only to take away.
+        None if args["shapes"].as_array().is_none_or(|s| s.is_empty()) => View::new(*screen::monitors().first().context("no monitor")?),
+        None => bail!("call look first"),
+    };
+    let n = draw::add(args, v)?;
+    app.repaint();
+    if n == 0 {
+        return Ok(vec![text("The drawing is gone.")]);
+    }
+    app.log(Who::Action, "Drew on the screen");
+    Ok(vec![text("Drawn. This is how it looks to the user. Later screenshots leave the drawing out, and it does not follow when the page scrolls or a window moves."), image(&draw::picture(v)?)])
 }
 
 fn picture(r: RECT) -> Result<Value> {
@@ -1661,5 +1696,37 @@ mod tests {
         // Switched off, a step must not land on whatever is there now.
         app.lock().alongside = false;
         assert!(call(&mut c, "act", json!({"steps": [click(hello)]})).1.contains("switched off"));
+    }
+
+    #[test]
+    #[ignore = "draws on the real screen for a moment"]
+    fn draws_on_the_real_screen() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        screen::dpi_aware();
+        screen::com();
+        draw::start();
+        let app = App::default();
+        let port = serve(app.clone(), "t".into()).unwrap();
+        let mut c = connect(port, "t");
+        let square = json!({"shapes": [{"shape": "box", "points": [[300, 300], [500, 400]], "fill": true}], "seconds": 60});
+        assert!(call(&mut c, "draw", square.clone()).1.contains("look first"));
+        call(&mut c, "look", json!({}));
+        let front = screen::foreground();
+        let p = View::new(screen::monitors()[0]).to_screen(400.0, 350.0).unwrap();
+        let below = screen::window_at(p);
+        let start = Instant::now();
+        let (bad, t) = call(&mut c, "draw", square);
+        println!("answered after {:?}: {t}", start.elapsed());
+        assert!(!bad);
+        sleep(Duration::from_millis(1200));
+        let win = unsafe { FindWindowW(None, w!("Paraglide drawing")) }.unwrap();
+        assert!(unsafe { IsWindowVisible(win) }.as_bool() && draw::showing());
+        // Clicks go to what is below, and the user keeps their window.
+        assert!(!screen::is_ours(screen::window_at(p)));
+        println!("same below: {}, same in front: {}", below == screen::window_at(p), front == screen::foreground());
+        app.halt();
+        assert!(!draw::showing());
+        until("fade", || !unsafe { IsWindowVisible(win) }.as_bool());
     }
 }

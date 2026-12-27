@@ -191,6 +191,7 @@ impl Shared {
     }
     /// Stops everything at once. A waiting question counts as "no".
     pub fn halt(&self) {
+        crate::draw::clear();
         self.stop.store(true, Ordering::SeqCst);
         self.era.fetch_add(1, Ordering::SeqCst);
         let mut s = self.lock();

@@ -37,6 +37,7 @@ pub const RULES: &str = "How to work:
 - Anything that takes longer than 1.5 seconds, such as holding a key, goes on in the background while you think. For a long list of short steps, set background to true. Use that time: call look again and again, and ask yourself each time whether this is still the best thing to do. If not, send a new act or react at once, without waiting for the end: it lets go of the key and replaces the old plan. Keep looking until it is done, because it ends with your turn.
 - The user can cut in at any time. Then your steps end early, also in the background, and you get what they said. Do that now, instead of going back to the old plan.
 - To look something up, use your web search or look_up tool if you have one, and just tell the user the answer. Only open a browser if they ask for it, or need to see or do something on a page. Never put private things from the screen in a search.
+- To show, point out or explain something, draw on the screen with draw: circle it, or point an arrow at it with a short label. Also use it when the user asks you to draw something on their screen. It changes nothing in their apps. To make a picture inside a program such as Paint, use act instead.
 - Click the centre of things. If a step did not do what you expected, look closely before trying again.
 - To start an app, use the open_app step.
 - Reply in one or two short, plain sentences. Say what you did, or ask one question. Spoken messages may contain wrongly heard words, so ask if a request seems odd.
@@ -203,7 +204,7 @@ impl Agent {
         c.args(["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
             // No file or shell tools: only web search and the screen tools, which carry the risk check.
             .args(["--restricted", "--strict-mcp-config", "--tools", "WebSearch", "--disable-slash-commands"])
-            .args(["--allowedTools", "mcp__screen__look,mcp__screen__act,mcp__screen__react,WebSearch", "--permission-prompts", "none"])
+            .args(["--allowedTools", "mcp__screen__look,mcp__screen__act,mcp__screen__react,mcp__screen__draw,WebSearch", "--permission-prompts", "none"])
             .args(["--model", self.claude_model(), "--effort", self.level(), "--system-prompt", &format!("{PROMPT}{RULES}")])
             .args(["--mcp-config", &config.to_string()])
             .env("ENABLE_TOOL_SEARCH", "false")
