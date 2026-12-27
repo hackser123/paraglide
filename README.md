@@ -7,6 +7,7 @@ A Skydive-style assistant for Windows, written in Rust and run by Claude, ChatGP
 1. Download `Paraglide.exe` from [Releases](https://github.com/hackser123/paraglide/releases/latest) and open it.
 2. Press **Start**. The Claude app opens with a message filled in. Press Enter there once.
 3. Type or talk in Paraglide. Your messages go to that chat, and the replies show in Paraglide.
+4. To talk to it, [download the voice recognition](#voice) once.
 
 The first time Claude uses the screen, Paraglide asks whether the Claude app may do that.
 
@@ -49,9 +50,38 @@ Both ways use your Claude plan's normal limits, never an API key. In Claude app 
 
 The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` in its `claude_desktop_config.json`. Restart the Claude app after changing it or updating Paraglide. If you move `Paraglide.exe`, change the path there. To undo it, remove the entry.
 
+## Voice
+
+**Download the new voice recognition first.** `Paraglide.exe` comes without it, so do this once. It is free, takes about 70 MB, and only understands English. It uses [Whisper](https://github.com/ggml-org/whisper.cpp), which runs on your computer, so your voice is not sent anywhere. Only the recognized text goes to the model you picked.
+
+Open PowerShell from the Start menu, paste this and press Enter:
+
+```powershell
+$voice = "$env:USERPROFILE\.paraglide-voice"
+New-Item -ItemType Directory -Force "$voice\program" | Out-Null
+curl.exe -L -o "$voice\program.zip" https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip
+curl.exe -L -o "$voice\base.en.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin
+Expand-Archive -Force "$voice\program.zip" "$voice\program"
+Remove-Item "$voice\program.zip"
+```
+
+Then switch the mic in Paraglide off and on again.
+
+Or do it by hand:
+
+1. Make a folder called `.paraglide-voice` in your user folder (`%USERPROFILE%`), and one called `program` inside it.
+2. Download [whisper-bin-x64.zip](https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip) and extract it into `program`. You should now have `.paraglide-voice\program\Release\whisper-server.exe`.
+3. Download [ggml-base.en-q5_1.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin), put it in `.paraglide-voice` and rename it to `base.en.bin`.
+
+**Slower but more accurate:** use [ggml-small.en-q5_1.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin) (190 MB) instead, renamed to `small.en.bin`. Paraglide uses the fast one if both are there.
+
+To remove the voice recognition, delete the `.paraglide-voice` folder.
+
+**Without the download,** Paraglide uses Windows dictation, which mishears more. If you use that, turn on **Settings > Privacy & security > Speech > Online speech recognition** in Windows. Your speech then goes to Microsoft to be recognized. With it off, an older offline recognizer is used, and your words go in the text box for you to check.
+
 ## Controls
 
-**Voice:** Whisper recognizes speech on this computer, so your voice is not sent anywhere for that. The recognized text goes to the model you picked. It is in `%USERPROFILE%\.paraglide-voice` (`base.en.bin` is the fast model; without it, the more accurate `small.en.bin` is used) and is English only. Delete that folder to remove it; Paraglide then falls back to Windows dictation. While the mic is on, the icon grows with the sound, and a pause ends your sentence. If you mute while talking, what you said so far still counts. Press the X next to it to drop it before it is sent.
+**Voice:** click the microphone, or hold F8, and talk. [Download the voice recognition](#voice) first. While the mic is on, the icon grows with the sound, and a pause ends your sentence. If you mute while talking, what you said so far still counts. Press the X next to it to drop it before it is sent.
 
 **Push to talk:** hold F8 in any app, speak, and let go. All you said while holding it becomes one message, also with pauses in it, and Paraglide does nothing on the screen until you let go. To change the key, open **...**, click the key next to **Push to talk** and press another one, a few together (such as Ctrl and M), or a side button of the mouse. The key also keeps its usual job in the app you are in, so pick one you do not need there. Paraglide only looks at the keys you chose, and at the others only while you are choosing.
 
@@ -97,29 +127,18 @@ Untick **Stop if risky** under **...** to switch these questions off. Claude can
 
 Turn on **Always let Claude use this PC** to skip the question each new chat asks first. Any Claude chat that uses Paraglide can then see your screen and use the mouse and keyboard. After you press Stop, it still asks. The ChatGPT app always asks.
 
-## Voice
-
-For good accuracy, turn on **Settings > Privacy & security > Speech > Online speech recognition** in Windows. Your speech then goes to Microsoft to be recognised. With it off, an older offline recognizer is used. It mishears more, so your words go in the text box for you to check.
-
 ## Good to know
 
 - While it works, screenshots of your screen go to Claude, or to OpenAI if you picked ChatGPT. Close anything private first.
 - The model needs seconds to think about each new screenshot. For anything that moves or is timed, it tells Paraglide what to watch for, and Paraglide reacts by itself, in about a tenth of a second in tests. It watches for colours and for changes, so it can miss things that need reading or understanding.
 - While it holds a key or does anything else that takes longer than 1.5 seconds, the model keeps looking and thinking, and can drop that and do something else. Deciding on a new plan still takes the model a second or more. This sends more screenshots, so it uses up more of your plan.
 - It cannot control apps that run as administrator.
-- After an update, the first start can take up to half a minute while a virus scanner checks the new file.
+- After an update, the first start can take a minute or two while a virus scanner checks the new file.
 - It is for your own use. Anthropic does not allow offering Claude plan sign-in to other people through your own app.
 
 ## Build
 
-`cargo build --release`, then run `target/release/paraglide.exe`. The rules for asking are in `src/risk.rs`. The connections to ChatGPT and Ollama are in `src/brain.rs`.
-
-## Voice files
-
-Voice recognition is in `src/whisper.rs`. The program and voice model it uses are too big to keep here. Put them in `%USERPROFILE%\.paraglide-voice`:
-
-1. Unpack `whisper-bin-x64.zip` from the [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases) into a folder named `program`, so that `program\Release\whisper-server.exe` exists.
-2. Save [`ggml-base.en-q5_1.bin`](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin) as `base.en.bin`.
+`cargo build --release`, then run `target/release/paraglide.exe`. The rules for asking are in `src/risk.rs`. The connections to ChatGPT and Ollama are in `src/brain.rs`, and voice recognition is in `src/whisper.rs`.
 
 ## Logos
 
