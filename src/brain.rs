@@ -233,6 +233,8 @@ pub struct Job {
     pub token: String,
     pub model: String,
     pub effort: &'static str,
+    /// Speed mode.
+    pub quick: bool,
     pub memory: std::sync::Arc<Mutex<Memory>>,
     /// The running Codex, so Stop can end it.
     pub child: std::sync::Arc<Mutex<Option<Child>>>,
@@ -388,6 +390,10 @@ impl Job {
                 messages.extend(m.messages.iter().cloned());
             }
             let mut ask = json!({"model": model, "messages": messages, "tools": list, "stream": false, "options": {"num_ctx": 16384}});
+            if self.quick {
+                // Loading the model again takes long, so it stays ready for a while.
+                ask["keep_alive"] = json!("30m");
+            }
             if can.thinks {
                 // This one takes a level and cannot switch thinking off.
                 let level = if model.contains("gpt-oss") { json!(if matches!(self.effort, "low" | "medium") { self.effort } else { "high" }) } else { json!(self.effort != "low") };
@@ -549,7 +555,7 @@ mod tests {
 
     fn job(app: &App, port: u16, model: &str) -> Job {
         app.lock().busy = true;
-        Job { app: app.clone(), port, token: "t".into(), model: model.into(), effort: "low", memory: Default::default(), child: Default::default(), now: Arc::new(AtomicU64::new(1)), turn: 1 }
+        Job { app: app.clone(), port, token: "t".into(), model: model.into(), effort: "low", quick: true, memory: Default::default(), child: Default::default(), now: Arc::new(AtomicU64::new(1)), turn: 1 }
     }
 
     /// Pretends to be Ollama. Returns where it is, and what it was asked.
@@ -606,6 +612,7 @@ mod tests {
         assert!(app.lock().log.iter().any(|(w, t)| *w == Who::Claude && t == "Done."));
         let asked = asked.lock().unwrap();
         assert_eq!((asked[0]["model"].as_str(), asked[0]["think"].as_bool()), (Some("sees"), Some(false)));
+        assert_eq!(asked[0]["keep_alive"], "30m");
         assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 3);
         let m = asked[1]["messages"].as_array().unwrap();
         assert!(m[2]["thinking"].is_null() && m[3]["role"] == "tool");

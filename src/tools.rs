@@ -229,6 +229,7 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
 
 /// Short of the two minutes after which Claude moves a tool call to the background.
 const TALK_WAIT: Duration = Duration::from_secs(100);
+const QUICK_NOTE: &str = "\n\n(The user switched on speed mode in Paraglide. If you have a tool that sets this session's effort, set it to low before the task. From now on act right away with as little thinking as you can, put several steps in one act, and keep replies to a few words. Being quick never means skipping a question about something risky.)";
 /// After this many waits with no message, about ten minutes, stop using up the plan.
 const QUIET: u32 = 6;
 
@@ -301,9 +302,13 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
                 app.resume();
                 conn.era.store(app.era.load(Ordering::SeqCst), Ordering::SeqCst);
                 app.status("Thinking");
-                let note = app.lock().new_effort.take().map(|e| format!(
+                let (effort, quick) = {
+                    let mut s = app.lock();
+                    (s.new_effort.take(), s.quick)
+                };
+                let note = effort.map(|e| if quick { QUICK_NOTE.into() } else { format!(
                     "\n\n(The user also set the effort slider in Paraglide to {e}. If you have a tool that sets this session's effort, set it to {e} before the task. Otherwise put about that much thought into your work.)"
-                ));
+                ) });
                 return format!("The user said in Paraglide:\n{said}{}", note.unwrap_or_default());
             }
         }
@@ -1061,6 +1066,12 @@ mod tests {
         app.lock().new_effort = Some("high");
         app.lock().inbox.push("one".into());
         assert!(call(&mut c, "talk", json!({})).1.contains("slider in Paraglide to high"));
+        {
+            let mut s = app.lock();
+            (s.new_effort, s.quick) = (Some("low"), true);
+            s.inbox.push("fast".into());
+        }
+        assert!(call(&mut c, "talk", json!({})).1.contains("switched on speed mode"));
         app.lock().inbox.push("two".into());
         assert_eq!(call(&mut c, "talk", json!({})).1, "The user said in Paraglide:\ntwo");
     }

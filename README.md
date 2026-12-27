@@ -14,7 +14,7 @@ You can also type "use Paraglide" in any chat in the Claude app that has the Par
 
 ## Pick a model
 
-Hold the icon for a moment. Three icons appear below the effort slider: Claude, ChatGPT and Ollama. Slide down onto one and let go. The icon at the top changes to match. You can also pick under **...** > **Talk to**. Each one has its own conversation.
+Hold the icon for a moment. Below the effort slider are the icons of Claude, ChatGPT and Ollama. Slide down onto one and let go. The icon at the top changes to match. You can also pick under **...** > **Talk to**. Each one has its own conversation.
 
 Claude and ChatGPT each work in two ways. Pick one under **...** > **Through**.
 
@@ -56,6 +56,8 @@ The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` 
 **Sound:** **...** > **Sound** picks the microphone and the speaker. The bar shows how loud the microphone is. Paraglide listens to the default microphone, so picking one changes it in Windows too. The speaker is only for Paraglide's voice.
 
 **Effort:** hold the icon for a moment and it turns into a slider, from Low to Max. Slide, then let go. Higher effort thinks longer and uses more of your plan. It applies from your next message. In app mode, Paraglide passes your choice to the chat, which sets it if it can.
+
+**Speed mode:** hold the icon, slide down onto the lightning bolt and let go. Do the same to switch it off, or pick an effort level. Every model then thinks as little as it can, so it answers sooner but makes more mistakes on hard tasks. With its own sign-in, Claude also uses Sonnet. ChatGPT and Ollama keep the model you picked. In app mode, Paraglide asks the chat to work this way. A small bolt on the icon shows that it is on.
 
 | Do this | To |
 |---|---|

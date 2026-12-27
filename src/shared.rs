@@ -47,6 +47,8 @@ pub struct State {
     pub extra: Vec<String>,
     /// An effort level the chat in the Claude app has not been told yet.
     pub new_effort: Option<&'static str>,
+    /// Speed mode: every model thinks as little as it can.
+    pub quick: bool,
     /// Which chat is waiting for messages. The newest one wins.
     pub listener: Option<u64>,
     pub listeners: u64,

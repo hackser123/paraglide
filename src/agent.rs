@@ -52,6 +52,8 @@ pub struct Agent {
     /// The picked model of each brain. Empty means it decides itself.
     pub models: [String; 3],
     pub effort: &'static str,
+    /// Speed mode.
+    pub quick: bool,
     proc: Option<(Child, ChildStdin)>,
     session: Arc<Mutex<Option<String>>>,
     /// For ChatGPT and Ollama.
@@ -102,7 +104,16 @@ pub fn sign_in() -> Result<()> {
 
 impl Agent {
     pub fn new(app: App, port: u16, token: String) -> Self {
-        Agent { app, port, token, brain: Brain::Claude, models: ["opus".into(), String::new(), String::new()], effort: "low", proc: None, session: Default::default(), memory: Default::default(), child: Default::default(), turn: Default::default() }
+        Agent { app, port, token, brain: Brain::Claude, models: ["opus".into(), String::new(), String::new()], effort: "low", quick: false, proc: None, session: Default::default(), memory: Default::default(), child: Default::default(), turn: Default::default() }
+    }
+
+    fn level(&self) -> &'static str {
+        if self.quick { "low" } else { self.effort }
+    }
+
+    /// In speed mode a quick model, unless the picked one is quicker still.
+    fn claude_model(&self) -> &str {
+        if self.quick && !self.models[0].contains("haiku") { "sonnet" } else { &self.models[0] }
     }
 
     pub fn send(&mut self, text: &str) {
@@ -140,7 +151,8 @@ impl Agent {
             port: self.port,
             token: self.token.clone(),
             model: self.models[self.brain as usize].clone(),
-            effort: self.effort,
+            effort: self.level(),
+            quick: self.quick,
             memory: self.memory.clone(),
             child: self.child.clone(),
             now: self.turn.clone(),
@@ -185,7 +197,7 @@ impl Agent {
             // No file, shell or web tools: only the two screen tools, which carry the risk check.
             .args(["--restricted", "--strict-mcp-config", "--tools", "", "--disable-slash-commands"])
             .args(["--allowedTools", "mcp__screen__look,mcp__screen__act,mcp__screen__react", "--permission-prompts", "none"])
-            .args(["--model", &self.models[0], "--effort", self.effort, "--system-prompt", &format!("{PROMPT}{RULES}")])
+            .args(["--model", self.claude_model(), "--effort", self.level(), "--system-prompt", &format!("{PROMPT}{RULES}")])
             .args(["--mcp-config", &config.to_string()])
             .env("ENABLE_TOOL_SEARCH", "false")
             .env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0")
@@ -348,6 +360,17 @@ mod tests {
         }
         println!("need_login={} busy={}", s.need_login, s.busy);
         assert!(!s.busy && !s.log.iter().any(|(_, t)| t.contains("could not connect")));
+    }
+
+    #[test]
+    fn speed_mode_thinks_little() {
+        let mut a = Agent::new(App::default(), 0, String::new());
+        a.effort = "max";
+        assert_eq!((a.level(), a.claude_model()), ("max", "opus"));
+        a.quick = true;
+        assert_eq!((a.level(), a.claude_model()), ("low", "sonnet"));
+        a.models[0] = "haiku".into();
+        assert_eq!(a.claude_model(), "haiku");
     }
 
     #[test]

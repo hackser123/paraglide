@@ -46,6 +46,24 @@ fn accent(brain: Brain) -> Color32 {
     }
 }
 
+/// What can be picked in the row below the slider.
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Model(Brain),
+    Speed,
+}
+
+impl Pick {
+    const ALL: [Pick; 4] = [Pick::Model(Brain::Claude), Pick::Model(Brain::ChatGpt), Pick::Model(Brain::Ollama), Pick::Speed];
+
+    fn name(self) -> &'static str {
+        match self {
+            Pick::Model(b) => b.name(),
+            Pick::Speed => "Speed mode",
+        }
+    }
+}
+
 /// Looks up which models there are to pick from.
 pub fn find_models(app: &App) {
     let (app, brain) = (app.clone(), app.lock().brain);
@@ -99,8 +117,8 @@ pub struct Panel {
     steering: bool,
     /// The effort before the slider was used, for when a model is picked instead.
     kept: Option<usize>,
-    /// The model under the pointer in the row below the slider.
-    aim: Option<Brain>,
+    /// What is under the pointer in the row below the slider.
+    aim: Option<Pick>,
     mark: Swap<Brain>,
     /// ChatGPT's logo.
     logo: egui::TextureHandle,
@@ -169,6 +187,7 @@ impl Panel {
         }
         agent.brain = saved["brain"].as_str().and_then(Brain::from_name).unwrap_or_default();
         agent.effort = EFFORT[set.effort.unwrap_or(0)].0;
+        agent.quick = saved["speed_mode"].as_bool().unwrap_or(false);
         #[cfg(debug_assertions)]
         if let Some(b) = std::env::var("PARAGLIDE_BRAIN").ok().and_then(|n| Brain::from_name(&n)) {
             agent.brain = b;
@@ -181,7 +200,8 @@ impl Panel {
             s.auto_send = saved["send_spoken"].as_bool().unwrap_or(true);
             s.brain = agent.brain;
             s.via_app = set.in_app.get(agent.brain as usize).copied().unwrap_or(false);
-            s.new_effort = set.effort.map(|e| EFFORT[e].0);
+            s.quick = agent.quick;
+            s.new_effort = if agent.quick { Some("low") } else { set.effort.map(|e| EFFORT[e].0) };
         }
         find_models(&app);
         *sound::SPEAKER.lock().unwrap() = saved["speaker"].as_str().map(String::from);
@@ -255,7 +275,7 @@ impl Panel {
             "text": self.set.text, "back": self.set.back, "speed": self.set.speed, "aloud": self.set.aloud,
             "model": self.agent.models[0], "chatgpt_model": self.agent.models[1], "ollama_model": self.agent.models[2], "brain": self.agent.brain.name(), "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "always_allow": s.always_welcome, "send_spoken": s.auto_send, "via_app": in_app[0], "chatgpt_app": in_app[1],
             "speaker": *sound::SPEAKER.lock().unwrap(),
-            "effort": self.set.effort.map(|e| EFFORT[e].0)
+            "effort": self.set.effort.map(|e| EFFORT[e].0), "speed_mode": self.agent.quick
         });
         let _ = std::fs::write(settings_path(), v.to_string());
     }
@@ -474,12 +494,32 @@ impl Panel {
     fn set_effort(&mut self, level: usize) {
         self.set.effort = Some(level);
         let name = EFFORT[level].0;
-        self.app.lock().new_effort = Some(name);
-        if self.agent.effort != name {
+        {
+            let mut s = self.app.lock();
+            s.new_effort = Some(name);
+            s.quick = false;
+        }
+        // Picking a level is a choice against speed mode.
+        let was_quick = std::mem::take(&mut self.agent.quick);
+        if self.agent.effort != name || was_quick {
             self.agent.effort = name;
             if !self.app.lock().via_app {
                 self.agent.restart();
             }
+        }
+        self.save();
+    }
+
+    /// Switches speed mode on or off, for the next message.
+    fn set_quick(&mut self, on: bool) {
+        self.agent.quick = on;
+        {
+            let mut s = self.app.lock();
+            s.quick = on;
+            s.new_effort = Some(if on { "low" } else { self.agent.effort });
+        }
+        if !self.app.lock().via_app {
+            self.agent.restart();
         }
         self.save();
     }
@@ -517,32 +557,38 @@ impl Panel {
             self.sliding = t % 3.0 > 1.5;
             self.set.effort = Some(if t % 3.0 > 2.2 { 3 } else { 1 });
             self.agent.brain = Brain::ALL[(t / 3.0) as usize % 3];
+            self.agent.quick = (t / 3.0) as usize % 2 == 1;
         }
 
         // The slider fits in the window as it is, so nothing jumps.
         let track = (row.width() - 40.0).min(170.0);
         let left = center.x - track / 2.0;
         let stop = |level: usize| left + track * level as f32 / (EFFORT.len() - 1) as f32;
-        let mut level = self.set.effort.unwrap_or(0);
+        // In speed mode the slider rests at its quickest end.
+        let quick = self.agent.quick;
+        let rest = |e: Option<usize>| if quick { 0 } else { e.unwrap_or(0) };
+        let mut level = rest(self.set.effort);
         let mut goal = stop(level);
-        let place = |b: Brain| center.x + GAP * (b as usize as f32 - 1.0);
+        let place = |i: usize| center.x + GAP * (i as f32 - 1.5);
         if self.sliding && !demo {
             self.steering |= moved > 5.0;
             // Below the slider, the pointer picks a model instead.
             let below = at.filter(|p| p.y > center.y + 25.0);
-            self.aim = below.and_then(|p| Brain::ALL.into_iter().find(|b| (p.x - place(*b)).abs() < GAP / 2.0));
+            self.aim = below.and_then(|p| (0..4).find(|i| (p.x - place(*i)).abs() < GAP / 2.0)).map(|i| Pick::ALL[i]);
             if below.is_some() {
                 self.set.effort = self.kept;
-                level = self.kept.unwrap_or(0);
+                level = rest(self.kept);
                 goal = stop(level);
             } else if let Some(p) = at.filter(|_| self.steering) {
                 goal = p.x.clamp(left, left + track);
                 level = ((goal - left) / track * (EFFORT.len() - 1) as f32).round() as usize;
             }
             if !down {
-                if let Some(b) = self.aim.take() {
-                    if b != self.agent.brain {
-                        self.choose(b, self.set.in_app.get(b as usize).copied().unwrap_or(false));
+                if let Some(a) = self.aim.take() {
+                    match a {
+                        Pick::Model(b) if b != self.agent.brain => self.choose(b, self.set.in_app.get(b as usize).copied().unwrap_or(false)),
+                        Pick::Model(_) => {}
+                        Pick::Speed => self.set_quick(!quick),
                     }
                 } else if self.steering && below.is_none() {
                     self.set_effort(level);
@@ -562,21 +608,28 @@ impl Panel {
 
         let color = motion::tint(&ctx, ui.scope_id().with("accent"), accent(self.agent.brain));
         if m > 0.0 {
-            // The models, below the slider.
+            // The models and speed mode, below the slider.
             let (r, _) = ui.allocate_exact_size(vec2(row.width(), 38.0 * m), Sense::hover());
             let spot = ui.painter().add(egui::Shape::Noop);
-            let back = egui::Rect::from_center_size(r.center(), vec2(GAP * 3.0 + 6.0, 34.0) * m);
+            let back = egui::Rect::from_center_size(r.center(), vec2(GAP * 4.0 + 2.0, 34.0) * m);
             glass.faded(ui.painter(), spot, back, (17.0 * m) as u8, DARK, m);
-            for b in Brain::ALL {
+            for (i, b) in Pick::ALL.into_iter().enumerate() {
                 let hot = motion::fade(&ctx, ui.scope_id().with(b.name()), self.aim == Some(b));
-                let here = motion::fade(&ctx, ui.scope_id().with((b.name(), "here")), b == self.agent.brain);
-                let at = pos2(egui::lerp(center.x..=place(b), m), r.center().y);
+                let on = if let Pick::Model(b) = b { b == self.agent.brain } else { self.agent.quick };
+                let here = motion::fade(&ctx, ui.scope_id().with((b.name(), "here")), on);
+                let at = pos2(egui::lerp(center.x..=place(i), m), r.center().y);
                 let mut p = ui.painter().clone();
                 p.multiply_opacity(m);
                 p.circle_filled(at, 14.5, Color32::from_white_alpha((26.0 * here + 40.0 * hot) as u8));
                 p.multiply_opacity(egui::lerp(0.6..=1.0, here.max(hot)));
-                mark(&p, b, self.logo.id(), at, (0.46 + 0.09 * hot) * m, 0.3 + hot, 0.0);
+                let k = (0.46 + 0.09 * hot) * m;
+                match b {
+                    Pick::Model(b) => mark(&p, b, self.logo.id(), at, k, 0.3 + hot, 0.0),
+                    Pick::Speed => bolt(&p, at, 1.75 * k, motion::tint(&ctx, ui.scope_id().with("bolt"), if on { GOLD } else { WHITE })),
+                }
             }
+            let x = center.x;
+            ui.painter().line_segment([pos2(x + GAP * m, r.center().y - 9.0 * m), pos2(x + GAP * m, r.center().y + 9.0 * m)], Stroke::new(1.0, Color32::from_white_alpha((50.0 * m) as u8)));
 
             let bar = egui::Rect::from_center_size(center, vec2(egui::lerp(30.0..=track + 34.0, m), egui::lerp(34.0..=28.0, m)));
             let spot = ui.painter().add(egui::Shape::Noop);
@@ -616,6 +669,16 @@ impl Panel {
         p.multiply_opacity(seen);
         mark(&p, shown.unwrap_or_default(), self.logo.id(), c, k * (0.4 + 0.6 * seen), spin + 2.5 * (1.0 - seen), beat);
 
+        // A small bolt on the icon shows that speed mode is on.
+        let on = motion::fade(&ctx, ui.scope_id().with("quick"), self.agent.quick) * (1.0 - m);
+        if on > 0.0 {
+            let at = c + vec2(15.0, 15.0);
+            let mut p = ui.painter().clone();
+            p.multiply_opacity(on);
+            p.circle_filled(at, 8.0 * on, DARK);
+            bolt(&p, at, 0.62 * on, GOLD);
+        }
+
         if self.sliding || was_sliding {
             return; // letting go of the slider is not a click
         }
@@ -623,7 +686,7 @@ impl Panel {
             self.dragging = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        if r.on_hover_text("Click to type. Hold for effort and models. Drag to a corner.").clicked() {
+        if r.on_hover_text("Click to type. Hold for effort, models and speed mode. Drag to a corner.").clicked() {
             self.open = !self.open;
             self.focus = self.open;
             self.settings = false;
@@ -886,6 +949,15 @@ fn icon(ui: &mut egui::Ui, which: Icon, fill: Color32, ink: Color32, tip: &str) 
     r.on_hover_text(tip).clicked()
 }
 
+/// The lightning bolt of speed mode.
+fn bolt(p: &egui::Painter, c: Pos2, k: f32, color: Color32) {
+    for part in [[vec2(2.5, -9.5), vec2(-5.5, 1.5), vec2(0.8, 1.5)], [vec2(-2.5, 9.5), vec2(5.5, -1.5), vec2(-0.8, -1.5)]] {
+        p.add(egui::Shape::convex_polygon(part.map(|v| c + v * k).to_vec(), color, Stroke::new(0.8 * k, color)));
+    }
+}
+
+const GOLD: Color32 = Color32::from_rgb(255, 204, 64);
+
 /// How far apart the models are below the slider.
 const GAP: f32 = 48.0;
 
@@ -1039,9 +1111,9 @@ impl eframe::App for Panel {
             ui.add_space(4.0);
 
             // The status pill, with Stop inside it.
-            let effort = format!("Effort: {}", EFFORT[self.set.effort.unwrap_or(0)].1);
+            let effort = if self.agent.quick && !self.steering { "Speed mode".into() } else { format!("Effort: {}", EFFORT[self.set.effort.unwrap_or(0)].1) };
             let sliding = self.morph > 0.35;
-            let word = if let Some(b) = self.aim { b.name().into() } else if sliding { effort } else if status == "Ready" && listening { "Listening".into() } else { status };
+            let word = if self.aim == Some(Pick::Speed) { format!("Speed mode {}", if self.agent.quick { "off" } else { "on" }) } else if let Some(b) = self.aim { b.name().into() } else if sliding { effort } else if status == "Ready" && listening { "Listening".into() } else { status };
             let busy = busy && !sliding;
             let (word, plain) = self.word.step(&ctx, Some(word), |a, b| a == b);
             let galley = ui.painter().layout_no_wrap(word.unwrap_or_default(), FontId::proportional(10.5), WHITE);
@@ -1266,12 +1338,12 @@ mod tests {
         // Past the slider on the way, which must not count.
         to(&mut m, 185.0, 40.0);
         assert_eq!(m.panel.set.effort, Some(3));
-        to(&mut m, 145.0 + GAP, 68.0);
-        assert_eq!((m.panel.aim, m.panel.set.effort), (Some(Brain::Ollama), Some(0)));
-        to(&mut m, 145.0, 68.0);
-        let up = egui::Event::PointerButton { pos: pos2(145.0, 68.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+        to(&mut m, 145.0 + GAP / 2.0, 68.0);
+        assert!(m.panel.aim == Some(Pick::Model(Brain::Ollama)) && m.panel.set.effort == Some(0));
+        to(&mut m, 145.0 - GAP / 2.0, 68.0);
+        let up = egui::Event::PointerButton { pos: pos2(145.0 - GAP / 2.0, 68.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
         m.run(0.6, vec![up]);
-        assert_eq!((m.panel.agent.brain, m.panel.aim, m.panel.set.effort), (Brain::ChatGpt, None, Some(0)));
+        assert!(m.panel.agent.brain == Brain::ChatGpt && m.panel.aim.is_none() && m.panel.set.effort == Some(0));
         let (via, brain) = { let s = m.panel.app.lock(); (s.via_app, s.brain) };
         assert!(!via && brain == Brain::ChatGpt && !m.panel.open && !m.panel.sliding);
         // Back to Claude, the way it was used before.
@@ -1281,6 +1353,34 @@ mod tests {
         assert!(m.panel.app.lock().via_app && m.panel.set.in_app == [true, true]);
         m.panel.choose(Brain::Ollama, false);
         assert!(!m.panel.app.lock().via_app && m.panel.set.in_app == [true, true]);
+    }
+
+    #[test]
+    fn speed_mode_switches_on_and_off() {
+        let mut m = Mouse::new();
+        m.panel.set_effort(3);
+        m.go(145.0);
+        let drop_on_bolt = |m: &mut Mouse| {
+            m.button(145.0, true, 0.8);
+            let pos = pos2(145.0 + 1.5 * GAP, 68.0);
+            m.run(0.1, vec![egui::Event::PointerMoved(pos)]);
+            assert!(m.panel.aim == Some(Pick::Speed));
+            m.run(0.6, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+            m.run(0.1, vec![egui::Event::PointerMoved(pos2(145.0, 25.0))]);
+        };
+        let state = |m: &Mouse| {
+            let s = m.panel.app.lock();
+            (m.panel.agent.quick, s.quick, s.new_effort, m.panel.set.effort)
+        };
+        drop_on_bolt(&mut m);
+        assert_eq!(state(&m), (true, true, Some("low"), Some(3)));
+        // The level from before is back.
+        drop_on_bolt(&mut m);
+        assert_eq!(state(&m), (false, false, Some(EFFORT[3].0), Some(3)));
+        // Picking a level ends it too.
+        m.panel.set_quick(true);
+        m.panel.set_effort(1);
+        assert_eq!(state(&m), (false, false, Some(EFFORT[1].0), Some(1)));
     }
 
     #[test]
