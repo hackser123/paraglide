@@ -96,6 +96,7 @@ fn demo(app: App) {
             app.lock().busy = true;
             app.status("Working");
         }
+        Ok("heard") => app.lock().heard = "Working out what you said...".into(),
         Ok("level") => {
             std::thread::spawn(move || {
                 app.lock().listening = true;

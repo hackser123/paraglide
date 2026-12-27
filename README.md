@@ -29,7 +29,7 @@ The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` 
 
 ## Controls
 
-**Voice:** Whisper recognizes speech on this computer, so your voice is not sent anywhere for that. The recognized text goes to Claude. It is in `%USERPROFILE%\.paraglide-voice` (`base.en.bin` is the fast model; without it, the more accurate `small.en.bin` is used) and is English only. Delete that folder to remove it; Paraglide then falls back to Windows dictation. While the mic is on, the icon grows with the sound, and a pause ends your sentence.
+**Voice:** Whisper recognizes speech on this computer, so your voice is not sent anywhere for that. The recognized text goes to Claude. It is in `%USERPROFILE%\.paraglide-voice` (`base.en.bin` is the fast model; without it, the more accurate `small.en.bin` is used) and is English only. Delete that folder to remove it; Paraglide then falls back to Windows dictation. While the mic is on, the icon grows with the sound, and a pause ends your sentence. If you mute while talking, what you said so far still counts. Press the X next to it to drop it before it is sent.
 
 **Sound:** **...** > **Sound** picks the microphone and the speaker. The bar shows how loud the microphone is. Paraglide listens to the default microphone, so picking one changes it in Windows too. The speaker is only for Paraglide's voice.
 

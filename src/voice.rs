@@ -92,7 +92,10 @@ pub fn off(app: &App) {
     let mut s = app.lock();
     s.listening = false;
     s.level = 0.0;
-    s.heard.clear();
+    // What was said just before muting is still being worked out.
+    if !crate::whisper::unfinished() {
+        s.heard.clear();
+    }
 }
 
 pub fn on(app: App, out: Sender<String>) {

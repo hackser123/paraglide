@@ -216,6 +216,17 @@ impl Panel {
         self.agent.stop();
     }
 
+    /// The X: drops what was said, before it is sent.
+    fn forget(&mut self) {
+        let (known, listening) = (crate::whisper::unfinished(), self.app.lock().listening);
+        crate::whisper::cancel(&self.app);
+        if !known && listening {
+            // Windows dictation can only be cancelled by starting again.
+            self.mic(false);
+            self.mic(true);
+        }
+    }
+
     fn hear(&mut self) {
         while let Ok(t) = self.rx.try_recv() {
             let (question, auto) = {
@@ -712,6 +723,7 @@ enum Icon {
     Send,
     Mic,
     More,
+    Close,
 }
 
 fn icon(ui: &mut egui::Ui, which: Icon, fill: Color32, ink: Color32, tip: &str) -> bool {
@@ -733,6 +745,10 @@ fn icon(ui: &mut egui::Ui, which: Icon, fill: Color32, ink: Color32, tip: &str) 
             let cup = (0..=8).map(|i| c + vec2(0.0, -1.0) + Vec2::angled(i as f32 * std::f32::consts::PI / 8.0) * 4.8).collect();
             p.add(egui::Shape::line(cup, Stroke::new(1.3, ink)));
             p.line_segment([c + vec2(0.0, 3.8), c + vec2(0.0, 6.5)], line);
+        }
+        Icon::Close => {
+            p.line_segment([c + vec2(-3.4, -3.4), c + vec2(3.4, 3.4)], line);
+            p.line_segment([c + vec2(-3.4, 3.4), c + vec2(3.4, -3.4)], line);
         }
         Icon::More => {
             for x in [-4.0, 0.0, 4.0] {
@@ -913,7 +929,18 @@ impl eframe::App for Panel {
                     }
                 }),
                 Some(Bubble::Heard(heard)) => glass.card(ui, "heard", DARK, 16, PAD, clear, |ui| {
-                    ui.label(RichText::new(heard).size(12.5));
+                    let line = ui.painter().layout_no_wrap(heard.clone(), FontId::proportional(12.5), WHITE);
+                    ui.set_width((line.size().x + 28.0).min(WIDE - 26.0));
+                    ui.horizontal(|ui| {
+                        let room = ui.available_width() - 26.0;
+                        ui.vertical(|ui| {
+                            ui.set_width(room);
+                            ui.add(egui::Label::new(RichText::new(heard).size(12.5)).wrap());
+                        });
+                        if icon(ui, Icon::Close, Color32::from_white_alpha(35), WHITE, "Forget what I said") {
+                            self.forget();
+                        }
+                    });
                 }),
                 Some(Bubble::Say(who, text)) => {
                     let [r, g, b] = self.set.back;

@@ -12,8 +12,8 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -232,9 +232,13 @@ impl Splitter {
         if self.quiet < 25 && self.sound.len() < 25 * RATE {
             return None;
         }
-        self.talking = false;
+        self.finish()
+    }
+
+    /// Ends the sentence here. Returns it if there was enough talking in it.
+    fn finish(&mut self) -> Option<Vec<f32>> {
         let sound = std::mem::take(&mut self.sound);
-        (self.voiced >= 10).then_some(sound)
+        (std::mem::take(&mut self.talking) && self.voiced >= 10).then_some(sound)
     }
 }
 
@@ -299,6 +303,68 @@ impl Drop for Mic {
     }
 }
 
+/// One sentence that still has to be recognized.
+struct Said {
+    sound: Vec<f32>,
+    /// It may be Claude's own voice, from the speakers.
+    own_voice: bool,
+    /// What `CANCELS` was when it was said.
+    cancels: u64,
+}
+
+/// Goes up when the user cancels what they said.
+static CANCELS: AtomicU64 = AtomicU64::new(0);
+/// How many sentences still have to be recognized.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// The user is in the middle of a sentence.
+static TALKING: AtomicBool = AtomicBool::new(false);
+
+/// Something the user said is not finished yet. It goes on after they mute.
+pub fn unfinished() -> bool {
+    TALKING.load(Ordering::SeqCst) || WAITING.load(Ordering::SeqCst) > 0
+}
+
+/// Forgets what the user said, if it was not sent yet.
+pub fn cancel(app: &App) {
+    CANCELS.fetch_add(1, Ordering::SeqCst);
+    app.lock().heard.clear();
+    app.repaint();
+}
+
+fn queue(app: &App, tx: &Sender<Said>, sound: Vec<f32>, own_voice: bool, cancels: u64) {
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    app.lock().heard = "Working out what you said...".into();
+    if tx.send(Said { sound, own_voice, cancels }).is_err() {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+    }
+    app.repaint();
+}
+
+/// Recognizes the sentences one by one, also those from just before the user muted.
+fn work(app: &App, rx: Receiver<Said>, out: &Sender<String>, recognize: impl Fn(&[f32]) -> Result<String>) {
+    for said in rx {
+        let kept = || CANCELS.load(Ordering::SeqCst) == said.cancels;
+        let start = Instant::now();
+        let text = if kept() { recognize(&said.sound) } else { Ok(String::new()) };
+        if cfg!(test) {
+            println!("{:.1}s of sound took {:?}: {text:?}", said.sound.len() as f32 / RATE as f32, start.elapsed());
+        }
+        let text = text.unwrap_or_else(|e| {
+            app.log(Who::Note, format!("Could not recognize that: {e:#}"));
+            String::new()
+        });
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        if !unfinished() {
+            app.lock().heard.clear();
+        }
+        // While a reply was read aloud, this may be Claude's own voice. Only "stop" counts then.
+        if kept() && !text.is_empty() && (!said.own_voice || understand(&text, false) == Some(Heard::Stop)) {
+            let _ = out.send(text);
+        }
+        app.repaint();
+    }
+}
+
 /// Listens until `live` says no, and sends each sentence.
 pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Result<()> {
     let (mut device, mut id) = default_mic()?;
@@ -306,40 +372,33 @@ pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Resul
     app.lock().unsure = false;
 
     // Recognizing runs beside listening, so nothing said meanwhile is lost.
-    let (tx, rx) = channel::<(Vec<f32>, bool)>();
+    let (tx, rx) = channel::<Said>();
     let (app2, out2) = (app.clone(), out.clone());
     let worker = std::thread::spawn(move || {
         let server = match Server::start() {
             Ok(s) => s,
             Err(e) => {
                 app2.log(Who::Note, format!("Voice is not available: {e:#}"));
+                WAITING.fetch_sub(rx.try_iter().count(), Ordering::SeqCst);
                 return;
             }
         };
-        for (sound, own_voice) in rx {
-            let start = Instant::now();
-            let text = server.text(&sound).unwrap_or_else(|e| {
-                app2.log(Who::Note, format!("Could not recognize that: {e:#}"));
-                String::new()
-            });
-            if cfg!(test) {
-                println!("{:.1}s of sound took {:?}: {text:?}", sound.len() as f32 / RATE as f32, start.elapsed());
-            }
-            app2.lock().heard.clear();
-            // While a reply was read aloud, this may be Claude's own voice. Only "stop" counts then.
-            if !text.is_empty() && (!own_voice || understand(&text, false) == Some(Heard::Stop)) {
-                let _ = out2.send(text);
-            }
-            app2.repaint();
-        }
+        work(&app2, rx, &out2, |sound| server.text(sound));
     });
 
     let (mut cut, mut wait, mut own_voice) = (Splitter::new(), vec![], false);
     let (start, mut checked, mut any, mut told) = (Instant::now(), Instant::now(), false, false);
+    let mut cancels = CANCELS.load(Ordering::SeqCst);
     while live() {
         sleep(Duration::from_millis(20));
         if worker.is_finished() {
+            TALKING.store(false, Ordering::SeqCst);
             bail!("the voice program did not start");
+        }
+        let now = CANCELS.load(Ordering::SeqCst);
+        if now != cancels {
+            cancels = now;
+            cut.finish();
         }
         let broken = mic.read(&mut wait).is_err();
         if broken || checked.elapsed().as_secs() >= 1 {
@@ -365,12 +424,12 @@ pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Resul
                 app.lock().heard = "...".into();
             }
             if let Some(sound) = done {
-                app.lock().heard = "Working out what you said...".into();
-                let _ = tx.send((sound, own_voice));
-            } else if was && !cut.talking {
+                queue(app, &tx, sound, own_voice, cancels);
+            } else if was && !cut.talking && WAITING.load(Ordering::SeqCst) == 0 {
                 app.lock().heard.clear();
             }
         }
+        TALKING.store(cut.talking, Ordering::SeqCst);
         app.lock().level = cut.level;
         app.repaint();
         if !told && !any && start.elapsed().as_secs() >= 12 {
@@ -378,7 +437,24 @@ pub fn listen(app: &App, out: &Sender<String>, live: &dyn Fn() -> bool) -> Resul
             app.log(Who::Note, "I haven't heard you yet. Check the microphone under ... > Sound.");
         }
     }
-    app.lock().level = 0.0;
+    // The user muted. What they were saying still counts.
+    let _ = mic.read(&mut wait);
+    let mut last = None;
+    for frame in wait.chunks_exact(FRAME) {
+        last = last.or(cut.push(frame));
+    }
+    let last = last.or_else(|| cut.finish());
+    if let Some(sound) = last.filter(|_| CANCELS.load(Ordering::SeqCst) == cancels) {
+        queue(app, &tx, sound, own_voice, cancels);
+    }
+    TALKING.store(false, Ordering::SeqCst);
+    let mut s = app.lock();
+    s.level = 0.0;
+    if !unfinished() {
+        s.heard.clear();
+    }
+    drop(s);
+    app.repaint();
     drop(tx);
     Ok(())
 }
@@ -413,6 +489,38 @@ mod tests {
             click.extend(tone(1.5, noise));
             assert!(run(&mut cut, &click).is_empty());
         }
+    }
+
+    #[test]
+    fn muting_keeps_the_sentence_and_the_x_drops_it() {
+        // Muted in the middle of a sentence.
+        let mut cut = Splitter::new();
+        run(&mut cut, &tone(1.0, 0.01));
+        assert!(run(&mut cut, &tone(1.0, 0.3)).is_empty());
+        let sound = cut.finish().unwrap();
+        assert!(sound.len() > RATE / 2 && !cut.talking && cut.finish().is_none());
+
+        let app = App::default();
+        let (tx, rx) = channel();
+        let (out, got) = channel();
+        let now = || CANCELS.load(Ordering::SeqCst);
+        queue(&app, &tx, sound.clone(), false, now());
+        assert!(unfinished() && !app.lock().heard.is_empty());
+        drop(tx); // muted
+        work(&app, rx, &out, |_| Ok("open Notepad".into()));
+        assert_eq!(got.try_recv().unwrap(), "open Notepad");
+        assert!(!unfinished() && app.lock().heard.is_empty());
+
+        // The X, once while it is being recognized and once while it waits.
+        let (tx, rx) = channel();
+        queue(&app, &tx, sound.clone(), false, now());
+        queue(&app, &tx, sound, false, now());
+        drop(tx);
+        work(&app, rx, &out, |_| {
+            cancel(&app);
+            Ok("delete it".into())
+        });
+        assert!(got.try_recv().is_err() && !unfinished());
     }
 
     #[test]
