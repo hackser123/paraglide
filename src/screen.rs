@@ -65,6 +65,12 @@ pub fn monitors() -> Vec<RECT> {
 
 /// Copies a rectangle of the desktop, as blue, green, red and an unused byte per pixel.
 pub fn grab(r: RECT) -> Result<Vec<u8>> {
+    let _hidden = crate::shot::hide();
+    as_shared(r)
+}
+
+/// The same, as a screen share shows it: with our windows, if the user wants that.
+pub fn as_shared(r: RECT) -> Result<Vec<u8>> {
     grab_as(r, r.right - r.left, r.bottom - r.top, true)
 }
 
@@ -104,12 +110,25 @@ fn grab_as(r: RECT, to_w: i32, to_h: i32, smooth: bool) -> Result<Vec<u8>> {
 
 /// A quick copy at the size Claude sees, for finding things in it.
 pub fn snap(r: RECT, w: i32, h: i32) -> Result<Picture> {
+    let _hidden = crate::shot::hide();
     Ok(Picture { px: grab_as(r, w, h, false)?, width: w as usize })
 }
 
 /// A tiny copy of the screen, only for noticing changes.
 pub fn glance(r: RECT) -> Result<Vec<u8>> {
-    grab_as(r, 160, 90, false)
+    let mut px = grab_as(r, 160, 90, false)?;
+    // Hiding our windows for this would make them blink in a screen share, so leave their places empty.
+    if crate::shot::visible() {
+        for o in our_places() {
+            let x = |v: i32| ((v - r.left) * 160 / (r.right - r.left).max(1)).clamp(0, 160);
+            let y = |v: i32| ((v - r.top) * 90 / (r.bottom - r.top).max(1)).clamp(0, 90);
+            for row in y(o.top)..(y(o.bottom) + 1).min(90) {
+                let (a, b) = (row * 160 + x(o.left), row * 160 + (x(o.right) + 1).min(160));
+                px[a as usize * 4..b as usize * 4].fill(0);
+            }
+        }
+    }
+    Ok(px)
 }
 
 /// True if two glances show the same screen, ignoring small things such as a clock or a blinking cursor.
@@ -126,7 +145,11 @@ pub fn capture(r: RECT) -> Result<Vec<u8>> {
 /// The same, together with the pixels it was made from.
 pub fn photo(r: RECT) -> Result<(Vec<u8>, Picture)> {
     let v = View::new(r);
-    jpeg(grab_as(r, v.shown_w, v.shown_h, true)?, v)
+    let px = {
+        let _hidden = crate::shot::hide();
+        grab_as(r, v.shown_w, v.shown_h, true)?
+    };
+    jpeg(px, v)
 }
 
 /// For pixels that are there already, at full size.
@@ -240,12 +263,31 @@ pub fn photo_time() -> bool {
     cfg!(debug_assertions) && std::env::var_os("PARAGLIDE_SHOW").is_some() && start.elapsed().as_millis() > 1600
 }
 
-/// Hides our panel from screenshots, so Claude never sees or reads its own controls.
+fn our_places() -> Vec<RECT> {
+    unsafe extern "system" fn each(w: HWND, out: LPARAM) -> BOOL {
+        unsafe {
+            let mut r = RECT::default();
+            if is_ours(w) && IsWindowVisible(w).as_bool() && GetWindowRect(w, &mut r).is_ok() && r.right > r.left {
+                (*(out.0 as *mut Vec<RECT>)).push(r);
+            }
+        }
+        true.into()
+    }
+    let mut all = vec![];
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) };
+    all
+}
+
+/// Hides our windows from screenshots, so Claude never sees or reads its own controls. If the user wants
+/// them in screen shares, they are only hidden while a screenshot is taken.
 pub fn hide_from_capture() {
+    // Whoever comes last decides by how things are now, not by how they were.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     unsafe extern "system" fn each(w: HWND, _: LPARAM) -> BOOL {
         unsafe {
             if is_ours(w) && IsWindowVisible(w).as_bool() {
-                let _ = SetWindowDisplayAffinity(w, if photo_time() { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
+                let _ = SetWindowDisplayAffinity(w, if photo_time() || crate::shot::visible() { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
             }
         }
         true.into()

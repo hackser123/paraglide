@@ -15,6 +15,7 @@ mod react;
 mod risk;
 mod screen;
 mod shared;
+mod shot;
 mod sound;
 mod tools;
 mod ui;

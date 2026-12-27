@@ -125,6 +125,8 @@ Untick **Stop if risky** under **...** to switch these questions off. Claude can
 
 **Drawing:** ask it to show or explain something, or to draw a picture, and it draws on top of your screen: arrows, circles, boxes, highlights, lines and labels. Clicks go through the drawing and nothing in your apps changes. It fades by itself, 20 seconds later unless the AI chose another time. **Clear drawing** below the icon, or Escape twice, takes it away at once. It does not follow when you scroll.
 
+**Show in screen shares:** Paraglide shows when you share or record your screen, with its cursor, its drawings and what you type in it. It blinks there for a moment when the AI takes a screenshot, and is gone while the AI reacts to something by itself, because the AI must not see its own panel. The glass then keeps its picture of the background until you switch windows. Turn this off under **...** to keep Paraglide out of every share and recording.
+
 Turn on **Always let Claude use this PC** to skip the question each new chat asks first. Any Claude chat that uses Paraglide can then see your screen and use the mouse and keyboard. After you press Stop, it still asks. The ChatGPT app always asks.
 
 ## Good to know

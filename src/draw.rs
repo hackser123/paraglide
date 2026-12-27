@@ -386,29 +386,60 @@ fn colour(name: &str) -> Result<[f32; 3]> {
     Ok([(n >> 16) as f32, (n >> 8 & 255) as f32, (n & 255) as f32])
 }
 
+/// The points of a shape, also if they come as text, as {x, y}, in one row, or as a place and a size.
+fn points(s: &Value, kind: &str, v: View) -> Result<Vec<(f64, f64)>> {
+    let read = s["points"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok());
+    let given = read.as_ref().unwrap_or(&s["points"]);
+    let solid = ["box", "circle", "highlight", "triangle"].contains(&kind);
+    let Some(list) = given.as_array().filter(|l| !l.is_empty()) else {
+        let n = |k: &str| s[k].as_f64();
+        ensure!(solid || kind == "text", "points is missing");
+        // Nothing said about the place means the middle of the screen.
+        let wide = n("w").or(n("width").filter(|w| *w > 20.0)).unwrap_or(200.0);
+        let high = n("h").or(n("height")).unwrap_or(wide);
+        let (w, h) = if solid { (wide, high) } else { (0.0, 0.0) };
+        let (x, y) = (n("x").unwrap_or((v.shown_w as f64 - w) / 2.0), n("y").unwrap_or((v.shown_h as f64 - h) / 2.0));
+        return Ok(if solid { vec![(x, y), (x + w, y + h)] } else { vec![(x, y)] });
+    };
+    if list.iter().all(Value::is_number) && list.len() % 2 == 0 {
+        return Ok(list.chunks_exact(2).filter_map(|c| Some((c[0].as_f64()?, c[1].as_f64()?))).collect());
+    }
+    let one = |q: &Value| Some((q[0].as_f64().or(q["x"].as_f64())?, q[1].as_f64().or(q["y"].as_f64())?));
+    list.iter().map(|q| one(q).context("each point is [x, y]")).collect()
+}
+
 fn shape(s: &Value, v: View) -> Result<Shape> {
     let scale = v.width as f32 / v.shown_w as f32;
+    // Small models call things by other names.
+    let kind = s["shape"].as_str().unwrap_or("").trim().to_lowercase();
+    let kind = match kind.as_str() {
+        "square" | "rectangle" | "rect" => "box",
+        "ellipse" | "oval" | "ring" | "dot" => "circle",
+        "label" => "text",
+        "curve" | "freehand" | "polyline" => "path",
+        k => k,
+    };
     let mut p: Vec<P> = vec![];
-    for q in s["points"].as_array().context("points is missing")? {
-        let (Some(x), Some(y)) = (q[0].as_f64(), q[1].as_f64()) else { bail!("each point is [x, y]") };
+    for (x, y) in points(s, kind, v)? {
         // Shapes may stick out a little.
         ensure!(x.abs() < 20_000.0 && y.abs() < 20_000.0, "a point is far outside the screen");
         let (x, y) = (x.clamp(0.0, v.shown_w as f64), y.clamp(0.0, v.shown_h as f64));
         p.push((v.left as f32 + x as f32 * scale, v.top as f32 + y as f32 * scale));
     }
-    let kind = s["shape"].as_str().unwrap_or("");
     let least = if kind == "text" { 1 } else { 2 };
     ensure!(p.len() >= least && p.len() <= 400, "{kind} needs {least} to 400 points");
     let words = crate::risk::clip(s["text"].as_str().unwrap_or(""), 200).to_string();
     let size = s["size"].as_f64().unwrap_or(17.0).clamp(8.0, 120.0) as f32 * scale;
     let mut out = Shape {
-        colour: colour(s["colour"].as_str().unwrap_or(""))?,
-        thick: s["width"].as_f64().unwrap_or(4.0).clamp(1.0, 60.0) as f32 * scale / 2.0,
+        colour: colour(s["colour"].as_str().or(s["color"].as_str()).unwrap_or(""))?,
+        thick: s["width"].as_f64().filter(|w| *w <= 60.0).unwrap_or(4.0).clamp(1.0, 60.0) as f32 * scale / 2.0,
         fill: if s["fill"] == true { 1.0 } else { 0.0 },
         ..Default::default()
     };
     let (a, b) = (p[0], p[p.len() - 1]);
-    let (l, t, r, d) = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+    // All four corners of a box are fine too.
+    let far = |i: fn(&P) -> f32| p.iter().map(i).fold((f32::MAX, f32::MIN), |m, x| (m.0.min(x), m.1.max(x)));
+    let ((l, r), (t, d)) = (far(|q| q.0), far(|q| q.1));
     // Next to a frame: above it, or below if there is no room.
     let above = if t - size * 1.5 > v.top as f32 { t - size * 1.3 } else { d + size * 1.3 };
     let mut at = ((l + r) / 2.0, above);
@@ -445,6 +476,8 @@ fn shape(s: &Value, v: View) -> Result<Shape> {
                 out.colour = colour("yellow")?;
             }
         }
+        "triangle" if p.len() == 2 => out.lines = vec![vec![((l + r) / 2.0, t), (r, d), (l, d), ((l + r) / 2.0, t)]],
+        "triangle" => out.lines = vec![p.iter().copied().chain([a]).collect()],
         "path" => out.lines = vec![smooth(&p)],
         "text" => {
             ensure!(!words.is_empty(), "text is missing");
@@ -540,6 +573,29 @@ mod tests {
         assert_eq!(at(&circle(false), 400, 200)[3], 255);
         let marked = paint(&shape(&json!({"shape": "highlight", "points": [[100, 100], [200, 200]]}), view()).unwrap(), 1.0);
         assert!((80..100).contains(&at(&marked, 400, 300)[3]));
+    }
+
+    #[test]
+    fn small_models_are_understood() {
+        let place = |s: Value| {
+            let l = &shape(&s, view()).unwrap().lines[0];
+            let far = |i: fn(&P) -> f32| l.iter().map(i).fold((f32::MAX, f32::MIN), |m, x| (m.0.min(x), m.1.max(x)));
+            (far(|q| q.0), far(|q| q.1))
+        };
+        let same = ((300.0, 500.0), (200.0, 400.0));
+        for s in [
+            json!({"shape": "square", "points": [[100, 100], [200, 200]]}),
+            json!({"shape": "rectangle", "points": "[[100, 100], [200, 200]]"}),
+            json!({"shape": "Rect", "points": [{"x": 100, "y": 100}, {"x": 200, "y": 200}]}),
+            json!({"shape": "box", "points": [100, 100, 200, 200]}),
+            json!({"shape": "box", "points": [[100, 100], [200, 100], [200, 200], [100, 200]]}),
+            json!({"shape": "square", "x": 100, "y": 100, "width": 100}),
+            json!({"shape": "triangle", "points": [[100, 100], [200, 200]]}),
+        ] {
+            assert_eq!(place(s.clone()), same, "{s}");
+        }
+        // Only "a square" is one in the middle.
+        assert_eq!(place(json!({"shape": "square"})), ((1180.0, 1580.0), (520.0, 920.0)));
     }
 
     #[test]

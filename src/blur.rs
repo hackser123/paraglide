@@ -1,6 +1,6 @@
 //! The frosted glass behind the bubbles: a small, blurred copy of what is under the window.
 //!
-//! The window is hidden from screen capture, so the copy shows only what is behind it.
+//! The window is hidden while the copy is made, so it shows only what is behind it.
 
 use crate::screen;
 use std::sync::Mutex;
@@ -31,7 +31,13 @@ pub fn watch(area: Option<RECT>, changed: impl Fn() + Send + 'static) {
     }
     std::thread::spawn(move || {
         // A window that can be photographed would end up in its own blur.
+        let mut kept = None;
         while !screen::photo_time() {
+            if crate::shot::shared() {
+                still(&mut kept, &changed);
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
             let area = *AREA.lock().unwrap();
             if let Some(r) = area
                 && let Ok(px) = screen::grab(r)
@@ -42,6 +48,40 @@ pub fn watch(area: Option<RECT>, changed: impl Fn() + Send + 'static) {
             std::thread::sleep(Duration::from_millis(70));
         }
     });
+}
+
+/// The whole screen behind the window, what was in front then, and when.
+type Kept = (RECT, Vec<u8>, (isize, String), std::time::Instant, RECT);
+
+/// While Paraglide shows in screen shares, each copy makes it blink there. So the glass keeps one copy
+/// of the screen until another window comes to the front.
+fn still(kept: &mut Option<Kept>, changed: &impl Fn()) {
+    let Some(r) = *AREA.lock().unwrap() else { return };
+    let Some(screen) = screen::monitors().into_iter().find(|m| r.left < m.right && r.right > m.left && r.top < m.bottom && r.bottom > m.top) else { return };
+    let w = screen::foreground();
+    let front = if screen::is_ours(w) { None } else { Some((w.0 as isize, screen::title(w))) };
+    let fits = kept.as_ref().is_some_and(|k| k.0 == screen && (k.3.elapsed().as_secs() < 2 || front.as_ref().is_none_or(|f| *f == k.2)));
+    if !fits {
+        let Ok(px) = screen::grab(screen) else { return };
+        *kept = Some((screen, px, front.unwrap_or_default(), std::time::Instant::now(), RECT::default()));
+    }
+    let Some(k) = kept else { return };
+    if k.4 == r {
+        return;
+    }
+    k.4 = r;
+    let (w, h, wide) = ((r.right - r.left) as usize, (r.bottom - r.top) as usize, screen.right - screen.left);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            // Where the window sticks out, the edge goes on.
+            let (x, y) = (x.clamp(screen.left, screen.right - 1) - screen.left, y.clamp(screen.top, screen.bottom - 1) - screen.top);
+            let i = ((y * wide + x) * 4) as usize;
+            px.extend_from_slice(&k.1[i..i + 4]);
+        }
+    }
+    *LATEST.lock().unwrap() = Some(frost(&px, w, h));
+    changed();
 }
 
 pub fn latest() -> Option<Glass> {

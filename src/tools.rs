@@ -820,6 +820,8 @@ fn watch(app: &App, h: &mut Hands, v: View, mut rules: Vec<Rule>, time: Duration
         }
     }
     screen::hide_from_capture();
+    // It looks many times a second.
+    let _hidden = crate::shot::hide();
     refocus(app);
     app.status("Watching");
     let (start, front) = (Instant::now(), screen::foreground());

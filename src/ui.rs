@@ -213,6 +213,7 @@ impl Panel {
             s.ask_everything = saved["ask_everything"].as_bool().unwrap_or(false);
             s.always_welcome = saved["always_allow"].as_bool().unwrap_or(false);
             s.no_stops = !saved["stop_if_risky"].as_bool().unwrap_or(true);
+            crate::shot::share(saved["in_shares"].as_bool().unwrap_or(true) && !cfg!(test));
             s.alongside = saved["alongside"].as_bool().unwrap_or(false);
             s.auto_send = saved["send_spoken"].as_bool().unwrap_or(true);
             s.talk_keys = talk_keys.clone();
@@ -297,7 +298,7 @@ impl Panel {
             "text": self.set.text, "back": self.set.back, "speed": self.set.speed, "aloud": self.set.aloud,
             "model": self.agent.models[0], "chatgpt_model": self.agent.models[1], "ollama_model": self.agent.models[2], "brain": self.agent.brain.name(), "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "always_allow": s.always_welcome, "send_spoken": s.auto_send, "via_app": in_app[0], "chatgpt_app": in_app[1],
             "speaker": *sound::SPEAKER.lock().unwrap(),
-            "effort": self.set.effort.map(|e| EFFORT[e].0), "speed_mode": self.agent.quick, "talk_keys": s.talk_keys, "alongside": s.alongside
+            "effort": self.set.effort.map(|e| EFFORT[e].0), "speed_mode": self.agent.quick, "talk_keys": s.talk_keys, "alongside": s.alongside, "in_shares": crate::shot::shared()
         });
         let _ = std::fs::write(settings_path(), v.to_string());
     }
@@ -894,6 +895,12 @@ impl Panel {
             let mut s = self.app.lock();
             let tip = "It works in a window behind yours, without your mouse or keyboard, so you can go on with something else. Buttons, text boxes and scrolling work in most apps. Games, dragging and shortcuts do not";
             motion::switch(ui, &mut s.alongside, "Work while I use the PC", true).on_hover_text(tip);
+        });
+        ui.horizontal(|ui| {
+            let tip = "Others see Paraglide when you share or record your screen, with what you type in it. It blinks there when the AI takes a screenshot. The AI itself never sees it";
+            let mut on = crate::shot::shared();
+            motion::switch(ui, &mut on, "Show in screen shares", true).on_hover_text(tip);
+            crate::shot::share(on);
         });
         ui.horizontal(|ui| {
             if motion::button(ui, "New chat", false, false).clicked() {
