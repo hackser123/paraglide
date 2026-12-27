@@ -1,5 +1,8 @@
 Get `Paraglide.exe` below, put it in a folder of its own and open it. If you have an older version, close it first and replace the file.
 
+**New in 0.3.2: it thinks while it works**
+- While it holds a key, or does anything else that takes longer than 1.5 seconds, the model keeps looking at the screen and thinking. If something better comes up, it lets go and does that instead. Changing its mind takes a few seconds, and the extra screenshots use up more of your plan.
+
 **New in 0.3.1: cut in at any time**
 - Type or say something while Paraglide holds a key or works through its steps. It lets go at once and does what you said.
 
@@ -18,7 +21,7 @@ Get `Paraglide.exe` below, put it in a folder of its own and open it. If you hav
 - Coming up with a new plan still takes the model a second or more. Only what it is already watching for is that fast.
 - Restart the Claude and ChatGPT apps after updating, if you use Paraglide through them.
 - Windows may say the publisher is unknown, because the file is not signed. The first start can take up to half a minute while a virus scanner checks it.
-- Your antivirus may block the file at first, because it is new and not signed. Norton 360 blocked the 0.3.0 download with "Access is denied" while its lab analysed it. If that happens, wait for the result and try again. You can also build it yourself from the source code.
+- Your antivirus may block the file at first, because it is new and not signed. Norton 360 blocked the 0.3.0 and 0.3.1 downloads with "Access is denied" while its lab analysed them. If that happens, wait for the result and try again. You can also build it yourself from the source code.
 - Fast reactions were tested with ChatGPT, not yet with Claude or Ollama. Please report problems.
 - Voice recognition needs a separate download. The README has the steps.
 - Windows 10 or 11, 64-bit.
