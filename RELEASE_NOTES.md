@@ -1,5 +1,11 @@
 Get `Paraglide.exe` below, put it in a folder of its own and open it. If you have an older version, close it first and replace the file.
 
+**New in 0.3.6: drawing on the screen**
+- Ask the AI to show you where something is, or to draw a picture, and it draws on top of your screen: arrows, circles, boxes, highlights, lines and labels. Clicks go through, and nothing in your apps changes.
+- Drawings fade by themselves. **Clear drawing** below the icon, or Escape twice, takes them away at once.
+- If you use the Claude app, restart it once after updating.
+- Tested with ChatGPT. Not yet tested with Claude or Ollama, over fullscreen games, or on a second monitor.
+
 **New in 0.3.5**
 - **Work while I use the PC:** turn it on under **...** and the AI works in a window behind yours, without your mouse and keyboard. Games, dragging, holding keys and shortcuts do not work that way, and some apps may ignore it.
 - **Look things up without a browser:** Claude and ChatGPT use their own web search, and models in Ollama look in Wikipedia. A small card shows what is being looked up. In the Claude app, web search has to be on in that chat, and the app has to be restarted once after updating.
