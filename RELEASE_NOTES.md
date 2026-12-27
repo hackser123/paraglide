@@ -1,5 +1,11 @@
 Get `Paraglide.exe` below, put it in a folder of its own and open it. If you have an older version, close it first and replace the file.
 
+**New in 0.3.7**
+- **Paraglide now shows in screen shares and recordings,** with its cursor, its drawings and what you type in it. This is on after updating. To hide it, turn off **Show in screen shares** under **...**. It blinks in the share for a moment when the AI takes a screenshot, and is gone while the AI reacts to something by itself.
+- **Models in Ollama see your screen with every message.** Before, they only saw it if they asked to look, and small models often did not.
+- **Drawing understands small models better,** for example when they call a box a "square".
+- Not yet tested: a real video call, and a real Ollama model.
+
 **New in 0.3.6: drawing on the screen**
 - Ask the AI to show you where something is, or to draw a picture, and it draws on top of your screen: arrows, circles, boxes, highlights, lines and labels. Clicks go through, and nothing in your apps changes.
 - Drawings fade by themselves. **Clear drawing** below the icon, or Escape twice, takes them away at once.
