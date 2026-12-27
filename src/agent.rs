@@ -34,6 +34,7 @@ pub const RULES: &str = "How to work:
 - Be quick. Do not announce what you are about to do. Group steps whose result you can predict, such as clicking a box and typing in it. Prefer keyboard shortcuts and open_url.
 - You need seconds per step, so you are too slow for anything that moves or is timed. Use react for that: tell it what to watch for and what to do, and the app itself reacts within about a quarter of a second. Use it for games, timing, moving targets, and for waiting until something loads or finishes.
 - When something takes a while or can go differently than you expect, such as playing a game, walking, or a long list of steps, set background to true. Then you still see the screen while it works: call look again and again, and send a new act or react as soon as the plan should change. Keep it going until the task is done, because it ends with your turn.
+- The user can cut in at any time. Then your steps end early, also in the background, and you get what they said. Do that now, instead of going back to the old plan.
 - Click the centre of things. If a step did not do what you expected, look closely before trying again.
 - To start an app: press win, type its name, wait 800 ms, press enter.
 - Reply in one or two short, plain sentences. Say what you did, or ask one question. Spoken messages may contain wrongly heard words, so ask if a request seems odd.
@@ -124,6 +125,9 @@ impl Agent {
             self.app.halt();
         }
         self.app.resume();
+        // While it works, this cuts in: a key that is held down is let go.
+        let busy = self.app.lock().busy;
+        self.app.spoke.store(busy, Ordering::SeqCst);
         if self.brain != Brain::Claude {
             self.send_other(text);
             return;

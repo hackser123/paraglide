@@ -95,6 +95,8 @@ pub struct Shared {
     pub era: AtomicU64,
     /// Goes up when a turn of the model is over. What it left running then ends.
     pub turn: AtomicU64,
+    /// The user said something that the model has not heard yet. What is running lets go at once.
+    pub spoke: AtomicBool,
     /// Held while a tool call runs.
     pub acting: Mutex<()>,
     pub ctx: OnceLock<eframe::egui::Context>,

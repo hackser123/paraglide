@@ -231,6 +231,8 @@ fn send(app: &App, text: &str) -> Result<()> {
         s.listener.is_some() || s.app_active() || s.gap.is_some_and(|t| t.elapsed().as_secs() < 20)
     };
     let linked = app.lock().linked.clone();
+    // Whatever it is doing, such as holding a key, ends now.
+    app.spoke.store(app.app_active(), Ordering::SeqCst);
     if is_linked(linked.as_deref(), found.as_ref().ok().map(|c| c.address.as_str()), active(app)) {
         app.lock().inbox.push(text.into());
         // Claude may have ended without listening again. Then the message goes into the chat instead.
@@ -251,6 +253,7 @@ fn send(app: &App, text: &str) -> Result<()> {
     app.status("Sending");
     app.resume();
     post(app, &c, text)?;
+    app.spoke.store(false, Ordering::SeqCst);
     app.lock().app_used = Some(Instant::now());
     app.lock().app_turn = true;
     app.status("Thinking");

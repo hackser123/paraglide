@@ -66,6 +66,7 @@ The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` 
 | Square button, or Esc twice | Stop at once |
 | Ctrl+Alt+Space | Show or hide |
 | Ctrl+Alt+D | Switch between voice and typing |
+| Type or say something while it works | Cut in. It lets go of any key it holds and does what you said |
 | Click anywhere yourself | Interrupt. It looks again before going on |
 | ... button | Speed, model, caption colours and other settings |
 

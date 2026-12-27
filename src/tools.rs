@@ -31,7 +31,7 @@ struct Hands {
 
 impl Hands {
     fn over(&self, app: &App) -> bool {
-        app.stopped() || self.leash.as_ref().is_some_and(|(end, turn)| end.load(Ordering::SeqCst) || *turn != app.turn.load(Ordering::SeqCst))
+        app.stopped() || app.spoke.load(Ordering::SeqCst) || self.leash.as_ref().is_some_and(|(end, turn)| end.load(Ordering::SeqCst) || *turn != app.turn.load(Ordering::SeqCst))
     }
 }
 
@@ -286,6 +286,10 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
         Some("react") => react(app, &mut h, conn, args),
         _ => Err(anyhow!("unknown tool")),
     });
+    if app.spoke.swap(false, Ordering::SeqCst) {
+        // The model hears it now. Nothing may go on as if it had not been said.
+        news.extend(end_job(app, &mut h));
+    }
     let mut added = if conn.from_app { vec![] } else { std::mem::take(&mut app.lock().extra) };
     if conn.from_app && !app.stopped() {
         let mut s = app.lock();
@@ -375,6 +379,7 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
             }
             if !s.inbox.is_empty() {
                 let said = std::mem::take(&mut s.inbox).join("\n");
+                app.spoke.store(false, Ordering::SeqCst);
                 s.listener = None;
                 s.app_turn = true;
                 s.app_used = Some(Instant::now());
@@ -534,7 +539,13 @@ fn perform(app: &App, h: &mut Hands, steps: &[Value], say: &mut dyn FnMut(String
             sleep(Duration::from_millis(80));
         }
         match step(app, h, s) {
-            Ok(m) => say(format!("{}. {m}", i + 1)),
+            Ok(m) => {
+                say(format!("{}. {m}", i + 1));
+                if app.spoke.load(Ordering::SeqCst) {
+                    say("The user said something, so it ended here.".into());
+                    return true;
+                }
+            }
             Err(e) => {
                 // Being replaced by a new plan is nothing to report to the user.
                 if app.stopped() || !h.over(app) {
@@ -702,17 +713,10 @@ fn watch(app: &App, h: &mut Hands, v: View, mut rules: Vec<Rule>, time: Duration
     let end = 'watch: loop {
         for i in 0..rules.len() {
             if h.over(app) {
-                break 'watch "Stopped.".to_string();
+                break 'watch if app.spoke.load(Ordering::SeqCst) { "Stopped, because the user said something." } else { "Stopped." }.to_string();
             }
             if start.elapsed() >= time {
                 break 'watch "The time is up.".into();
-            }
-            // In the background, the model hears it with its next look and decides.
-            if h.leash.is_none() {
-                let s = app.lock();
-                if !s.extra.is_empty() || !s.inbox.is_empty() {
-                    break 'watch "Stopped, because the user said something.".into();
-                }
             }
             let now = screen::foreground();
             if now != front && !screen::is_ours(now) {
@@ -862,6 +866,7 @@ fn same(a: &Control, b: &Control) -> bool {
 
 fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
     ensure!(!app.stopped(), "stopped by the user");
+    ensure!(!app.spoke.load(Ordering::SeqCst), "the user said something, so this was not done");
     ensure!(!h.over(app), "replaced by a new plan");
     yield_to_user(app)?;
     app.status("Working");
@@ -972,7 +977,7 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
             sleep(Duration::from_millis(60));
             app.injecting.store(false, Ordering::SeqCst);
             r?;
-            what
+            if held.is_some() && h.over(app) { format!("{what}, let go early") } else { what }
         }
         "open_url" => {
             let what = format!("Open {}", clip(get("url"), 200));
@@ -1249,6 +1254,61 @@ mod tests {
             let r = talk(&app, &conn, &msg, Duration::from_millis(1));
             assert_eq!(r.contains("Stop calling"), i == QUIET, "{i}: {r}");
         }
+    }
+
+    #[test]
+    fn the_user_can_cut_in() {
+        let app = App::default();
+        app.lock().busy = true;
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let mut c = connect(port, "k");
+        for background in [false, true] {
+            let start = Instant::now();
+            let a = app.clone();
+            let t = std::thread::spawn(move || {
+                sleep(Duration::from_millis(200));
+                a.lock().extra.push("the other way".into());
+                a.spoke.store(true, Ordering::SeqCst);
+            });
+            let long = json!({"do": "wait", "ms": 8000, "risky": false});
+            let mut said = call(&mut c, "act", json!({"background": background, "steps": [long, long]})).1;
+            if background {
+                // Either answer may be the one that carries it.
+                said += &call(&mut c, "look", json!({"ms": 5000})).1;
+            }
+            t.join().unwrap();
+            assert!(said.contains("user said something") && start.elapsed().as_secs() < 2, "{said} {:?}", start.elapsed());
+            // It heard that, so the next steps run as usual.
+            assert!(!app.spoke.load(Ordering::SeqCst) && app.lock().extra.is_empty());
+            assert!(!call(&mut c, "act", json!({"steps": [{"do": "wait", "ms": 1, "risky": false}]})).1.contains("said something"));
+        }
+    }
+
+    /// Holds a key in the "Reaction test" window and lets go when the user says something.
+    #[test]
+    #[ignore]
+    fn a_held_key_is_let_go() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use windows::core::w;
+        screen::com();
+        let app = App::default();
+        app.lock().busy = true;
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let mut c = connect(port, "k");
+        app.lock().no_stops = true; // it does not know this window, so it would ask
+        let win = unsafe { FindWindowW(None, w!("Reaction test")) }.expect("open the test window first");
+        screen::activate(win);
+        sleep(Duration::from_millis(400));
+        let a = app.clone();
+        let t = std::thread::spawn(move || {
+            sleep(Duration::from_millis(1500));
+            a.lock().extra.push("stop walking".into());
+            a.spoke.store(true, Ordering::SeqCst);
+        });
+        let (_, said) = call(&mut c, "act", json!({"steps": [{"do": "key", "keys": "2", "ms": 8000, "risky": false}]}));
+        t.join().unwrap();
+        println!("{said}");
+        assert!(said.contains("let go early"));
     }
 
     #[test]
