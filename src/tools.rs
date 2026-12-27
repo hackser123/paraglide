@@ -1,5 +1,6 @@
 //! The two tools Claude gets, served over MCP. Every action passes the risk check here.
 
+use crate::brain::Brain;
 use crate::pointer;
 use crate::risk::{self, Control, Verdict, clip};
 use crate::screen::{self, View};
@@ -43,7 +44,7 @@ fn connection(s: TcpStream, app: App, token: &str, hands: Arc<Mutex<Hands>>) -> 
     let first = lines.next().context("closed")??;
     let from_app = first == format!("{token} app");
     ensure!(first == token || from_app, "wrong token");
-    let conn = Arc::new(Conn { from_app, era: AtomicU64::new(app.era.load(Ordering::SeqCst)), welcome: AtomicBool::new(!from_app), running: Mutex::default(), talks: Mutex::default(), quiet: AtomicU32::new(0) });
+    let conn = Arc::new(Conn { from_app, chatgpt: AtomicBool::new(false), era: AtomicU64::new(app.era.load(Ordering::SeqCst)), welcome: AtomicBool::new(!from_app), running: Mutex::default(), talks: Mutex::default(), quiet: AtomicU32::new(0) });
     let out = Arc::new(Mutex::new(s));
     for line in lines {
         let Ok(line) = line else { break };
@@ -55,6 +56,10 @@ fn connection(s: TcpStream, app: App, token: &str, hands: Arc<Mutex<Hands>>) -> 
         if msg["method"] == "notifications/cancelled" && conn.running.lock().unwrap().contains(&msg["params"]["requestId"]) {
             // Claude has given up on this call, so it must not go on, or be approved later.
             abandon(&app, &conn);
+        }
+        if msg["method"] == "paraglide/client" {
+            let name = msg["params"]["name"].as_str().unwrap_or("").to_lowercase();
+            conn.chatgpt.store(["codex", "chatgpt", "openai"].iter().any(|n| name.contains(n)), Ordering::SeqCst);
         }
         if msg["method"] == "paraglide/show" {
             app.lock().show = true;
@@ -103,9 +108,11 @@ fn abandon(app: &App, conn: &Conn) {
     }
 }
 
-/// One program using the tools: our own Claude Code, or the Claude app.
+/// One program using the tools: one that Paraglide runs itself, or the Claude or ChatGPT app.
 struct Conn {
     from_app: bool,
+    /// It is the ChatGPT app.
+    chatgpt: AtomicBool,
     era: AtomicU64,
     /// Whether the user said the Claude app may use the computer.
     welcome: AtomicBool,
@@ -116,6 +123,12 @@ struct Conn {
     quiet: AtomicU32,
 }
 
+impl Conn {
+    fn brain(&self) -> Brain {
+        if self.chatgpt.load(Ordering::SeqCst) { Brain::ChatGpt } else { Brain::Claude }
+    }
+}
+
 /// Decides whether a program may act at all. The Claude app needs a yes first, and again after Stop.
 fn admit(app: &App, conn: &Conn) -> Result<()> {
     let current = || conn.era.load(Ordering::SeqCst) == app.era.load(Ordering::SeqCst);
@@ -124,17 +137,18 @@ fn admit(app: &App, conn: &Conn) -> Result<()> {
         return Ok(());
     }
     ensure!(!app.lock().busy, "Paraglide is busy with a task the user gave it directly. Try again when it is done.");
-    // After a Stop it still asks.
-    if app.lock().always_welcome && !app.stopped() && current() {
+    let name = conn.brain().name();
+    // After a Stop it still asks. The setting is only about Claude.
+    if conn.brain() == Brain::Claude && app.lock().always_welcome && !app.stopped() && current() {
         conn.welcome.store(true, Ordering::SeqCst);
     }
     if !conn.welcome.load(Ordering::SeqCst) || app.stopped() || !current() {
         // `resume` waits for the running call, which is us, so clear the stop directly.
         app.stop.store(false, Ordering::SeqCst);
         let era = app.era.load(Ordering::SeqCst);
-        let yes = app.ask("Let the Claude app see your screen and use the mouse and keyboard?", "it is starting, or you pressed Stop. Risky steps still ask");
+        let yes = app.ask(&format!("Let the {name} app see your screen and use the mouse and keyboard?"), "it is starting, or you pressed Stop. Risky steps still ask");
         conn.welcome.store(yes, Ordering::SeqCst);
-        ensure!(yes, "The user did not allow the Claude app to use the computer. Do not try again unless they ask.");
+        ensure!(yes, "The user did not allow the {name} app to use the computer. Do not try again unless they ask.");
         conn.era.store(era, Ordering::SeqCst);
     }
     app.lock().app_used = Some(Instant::now());
@@ -189,7 +203,7 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
         Some("act") => act(app, &mut h, args),
         _ => Err(anyhow!("unknown tool")),
     });
-    let mut added = vec![];
+    let mut added = if conn.from_app { vec![] } else { std::mem::take(&mut app.lock().extra) };
     if conn.from_app && !app.stopped() {
         let mut s = app.lock();
         s.app_used = Some(Instant::now());
@@ -217,6 +231,7 @@ const QUIET: u32 = 6;
 fn talk_tool() -> Value {
     json!({
         "name": "talk",
+        "annotations": {"readOnlyHint": true},
         "description": "Show and read out your reply in Paraglide, then wait for the next message the user types or speaks there. Call it again after every message, and whenever it says nothing came yet.",
         "inputSchema": {"type": "object", "properties": {
             "say": {"type": "string", "description": "Your reply, in one or two short, plain sentences. Leave out when there is nothing to say."}
@@ -226,6 +241,11 @@ fn talk_tool() -> Value {
 
 /// Waits for a message from Paraglide's text box or microphone. Runs without the locks, so it blocks nothing.
 fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
+    let brain = conn.brain();
+    let picked = app.lock().brain;
+    if picked != brain {
+        return format!("Paraglide is set to {} now, so nothing typed there comes here. Stop calling talk. To change it, the user picks {} in Paraglide under ...", picked.name(), brain.name());
+    }
     if let Some(say) = msg["params"]["arguments"]["say"].as_str().filter(|s| !s.trim().is_empty()) {
         app.log(Who::Claude, say.trim());
     }
@@ -236,7 +256,7 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
         (s.posted.take(), s.linked.is_some() && s.linked_by == by)
     };
     if posted.is_some() || !known {
-        let chat = posted.or_else(|| if cfg!(test) { None } else { crate::chat::address() });
+        let chat = posted.or_else(|| if cfg!(test) { None } else { crate::chat::address(brain) });
         let mut s = app.lock();
         s.linked = chat;
         s.linked_by = by;
@@ -264,7 +284,7 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
         {
             let mut s = app.lock();
             if s.listener != Some(me) {
-                return "Another Claude chat is listening to Paraglide now, or the user switched this off. Stop calling talk.".into();
+                return "Another chat is listening to Paraglide now, or the user switched this off. Stop calling talk.".into();
             }
             if !s.inbox.is_empty() {
                 let said = std::mem::take(&mut s.inbox).join("\n");
@@ -287,7 +307,7 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
             app.lock().listener = None;
             if conn.quiet.fetch_add(1, Ordering::SeqCst) + 1 >= QUIET {
                 conn.quiet.store(0, Ordering::SeqCst);
-                app.log(Who::Note, "The Claude app stopped waiting. Type or talk to go on.");
+                app.log(Who::Note, format!("The {} app stopped waiting. Type or talk to go on.", brain.name()));
                 return "No message for ten minutes. Stop calling talk. The user will ask again.".into();
             }
             // Keep showing "ready" during the short gap before the next call.
@@ -302,6 +322,7 @@ fn tool_list() -> Value {
     json!([
         {
             "name": "look",
+            "annotations": {"readOnlyHint": true},
             "description": "Take a screenshot. Coordinates for `act` are pixels in the latest full screenshot. Pass `region` to zoom in on small text; act coordinates still refer to the full screenshot.",
             "inputSchema": {"type": "object", "properties": {
                 "monitor": {"type": "integer", "description": "0 is the main monitor"},
@@ -754,7 +775,7 @@ mod tests {
     #[test]
     fn the_user_can_let_every_chat_in() {
         let app = App::default();
-        let new = || Conn { from_app: true, era: AtomicU64::new(app.era.load(Ordering::SeqCst)), welcome: AtomicBool::new(false), running: Mutex::default(), talks: Mutex::default(), quiet: AtomicU32::new(0) };
+        let new = || Conn { from_app: true, chatgpt: AtomicBool::new(false), era: AtomicU64::new(app.era.load(Ordering::SeqCst)), welcome: AtomicBool::new(false), running: Mutex::default(), talks: Mutex::default(), quiet: AtomicU32::new(0) };
         app.lock().always_welcome = true;
         let conn = new();
         admit(&app, &conn).unwrap();
@@ -791,6 +812,22 @@ mod tests {
             assert!(start.elapsed().as_secs() < 4, "waited too long: {what}");
             sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn messages_go_to_the_picked_app() {
+        let app = App::default();
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let (mut claude, mut chatgpt) = (connect(port, "k app"), connect(port, "k app"));
+        for (c, name) in [(&mut claude, "claude-ai"), (&mut chatgpt, "codex-mcp-client")] {
+            writeln!(c.get_mut(), "{}", json!({"jsonrpc": "2.0", "method": "paraglide/client", "params": {"name": name}})).unwrap();
+        }
+        app.lock().brain = Brain::ChatGpt;
+        app.lock().inbox.push("open Notepad".into());
+        assert!(call(&mut claude, "talk", json!({})).1.contains("set to ChatGPT"));
+        assert!(call(&mut chatgpt, "talk", json!({})).1.contains("open Notepad"));
+        app.lock().brain = Brain::Claude;
+        assert!(call(&mut chatgpt, "talk", json!({})).1.contains("set to Claude"));
     }
 
     #[test]
@@ -870,7 +907,7 @@ mod tests {
     fn waiting_ends_by_itself() {
         let app = App::default();
         let id = json!(1);
-        let conn = Conn { from_app: true, era: AtomicU64::new(0), welcome: AtomicBool::new(true), running: Mutex::new(vec![id.clone()]), talks: Mutex::default(), quiet: AtomicU32::new(0) };
+        let conn = Conn { from_app: true, chatgpt: AtomicBool::new(false), era: AtomicU64::new(0), welcome: AtomicBool::new(true), running: Mutex::new(vec![id.clone()]), talks: Mutex::default(), quiet: AtomicU32::new(0) };
         let msg = json!({"id": 1, "params": {"arguments": {}}});
         for i in 1..=QUIET {
             let r = talk(&app, &conn, &msg, Duration::from_millis(1));

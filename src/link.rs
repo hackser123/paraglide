@@ -100,6 +100,7 @@ fn for_claude_code(port: u16) -> Result<()> {
 fn for_claude_app() -> Result<()> {
     let mut link: Option<Link> = None;
     let waiting: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let mut client = Value::Null;
     for line in std::io::stdin().lines() {
         let line = line?;
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -111,13 +112,16 @@ fn for_claude_app() -> Result<()> {
             continue;
         }
         let Some(id) = id else { continue };
+        if msg["method"] == "initialize" {
+            client = msg["params"]["clientInfo"]["name"].clone();
+        }
         if msg["method"] != "tools/call" {
             say(&envelope(id, basics(&msg)).to_string());
             continue;
         }
         waiting.lock().unwrap().push(id.clone());
         let sent = link.as_mut().is_some_and(|(s, open)| open.load(Ordering::SeqCst) && writeln!(s, "{line}").is_ok());
-        if !sent && let Err(e) = open(&mut link, &waiting, &line) {
+        if !sent && let Err(e) = open(&mut link, &waiting, &client, &line) {
             waiting.lock().unwrap().retain(|w| *w != id);
             say(&envelope(id, Some(failure(format!("{e:#}")))).to_string());
         }
@@ -128,7 +132,7 @@ fn for_claude_app() -> Result<()> {
 /// The connection, and whether Paraglide is still at the other end.
 type Link = (TcpStream, Arc<AtomicBool>);
 
-fn open(link: &mut Option<Link>, waiting: &Arc<Mutex<Vec<Value>>>, line: &str) -> Result<()> {
+fn open(link: &mut Option<Link>, waiting: &Arc<Mutex<Vec<Value>>>, client: &Value, line: &str) -> Result<()> {
     let mut s = find_or_open()?;
     let alive = Arc::new(AtomicBool::new(true));
     let (from, waiting, a) = (s.try_clone()?, waiting.clone(), alive.clone());
@@ -145,6 +149,7 @@ fn open(link: &mut Option<Link>, waiting: &Arc<Mutex<Vec<Value>>>, line: &str) -
             say(&envelope(id, Some(failure("Paraglide was closed.".into()))).to_string());
         }
     });
+    writeln!(s, "{}", json!({"jsonrpc": "2.0", "method": "paraglide/client", "params": {"name": client}}))?;
     writeln!(s, "{line}").context("lost the connection to Paraglide")?;
     // If Paraglide closes, the next call opens it again.
     *link = Some((s, alive));

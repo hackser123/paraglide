@@ -39,6 +39,12 @@ pub struct State {
     /// Messages typed here go to a chat in the Claude app.
     pub via_app: bool,
     pub inbox: Vec<String>,
+    /// Which model messages go to.
+    pub brain: crate::brain::Brain,
+    /// The models of `brain` to pick from: what they are called, and what to show.
+    pub models: Vec<(String, String)>,
+    /// What the user added while ChatGPT or Ollama was working.
+    pub extra: Vec<String>,
     /// An effort level the chat in the Claude app has not been told yet.
     pub new_effort: Option<&'static str>,
     /// Which chat is waiting for messages. The newest one wins.
@@ -52,6 +58,8 @@ pub struct State {
     /// When the last wait ended with no message. Claude calls again a moment later.
     pub gap: Option<Instant>,
     pub need_login: bool,
+    /// The program for `brain` is not installed.
+    pub missing: bool,
     pub ask_everything: bool,
     /// The user lets every Claude chat use the computer without asking first. Only the panel can set this.
     pub always_welcome: bool,

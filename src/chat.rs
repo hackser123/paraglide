@@ -1,5 +1,6 @@
-//! Sends messages to whichever chat is open in the Claude app, by typing them into its message box.
+//! Sends messages to whichever chat is open in the Claude app or the ChatGPT app, by typing them into its message box.
 
+use crate::brain::Brain;
 use crate::screen;
 use crate::shared::{App, Who};
 use anyhow::{Context, Result, ensure};
@@ -12,7 +13,7 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Interface};
 
-/// The chat that is open in the Claude app.
+/// The chat that is open in the app.
 struct Open {
     window: HWND,
     text_box: IUIAutomationElement,
@@ -20,10 +21,10 @@ struct Open {
     address: String,
 }
 
-fn windows_of_claude() -> Vec<HWND> {
+fn windows_of(brain: Brain) -> Vec<HWND> {
     unsafe extern "system" fn each(w: HWND, list: LPARAM) -> BOOL {
         let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
-        if unsafe { IsWindowVisible(w) }.as_bool() && screen::process_name(w) == "claude" && screen::class(w) == "Chrome_WidgetWin_1" {
+        if unsafe { IsWindowVisible(w) }.as_bool() && screen::class(w) == "Chrome_WidgetWin_1" {
             list.push(w);
         }
         true.into()
@@ -33,6 +34,8 @@ fn windows_of_claude() -> Vec<HWND> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut list as *mut _ as isize));
     }
+    let name = brain.name().to_lowercase();
+    list.retain(|w| screen::process_name(*w).to_lowercase() == name);
     list
 }
 
@@ -46,6 +49,11 @@ fn wake(w: HWND) {
         true.into()
     }
     unsafe {
+        // A minimized app may not describe its contents at all.
+        if IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
+        }
+        let _ = each(w, LPARAM(0));
         let _ = EnumChildWindows(Some(w), Some(each), LPARAM(0));
     }
 }
@@ -74,6 +82,10 @@ fn look_in(uia: &IUIAutomation, window: HWND) -> Result<Open> {
             let kind = e.CurrentControlType()?;
             if kind == UIA_DocumentControlTypeId && address.is_empty() {
                 address = value(&e).split(['?', '#']).next().unwrap_or("").to_string();
+                // In the ChatGPT app every chat has the same address, but not the same title.
+                if !address.starts_with("http") {
+                    address = format!("{address}#{}", String::from_utf16_lossy(&e.CurrentName()?));
+                }
             }
             if kind == UIA_EditControlTypeId && String::from_utf16_lossy(&e.CurrentClassName()?).contains("ProseMirror") {
                 // With chats side by side, take the one being used.
@@ -87,9 +99,28 @@ fn look_in(uia: &IUIAutomation, window: HWND) -> Result<Open> {
     }
 }
 
-fn find(patience: Duration) -> Result<Open> {
-    let list = windows_of_claude();
-    ensure!(!list.is_empty(), "The Claude app is not open. Open it, pick a chat, then try again");
+/// Opens the ChatGPT app. It only describes its chats to other programs when started like this.
+fn open_chatgpt() -> Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
+    use windows::core::w;
+    let opener: IApplicationActivationManager = unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL) }?;
+    unsafe { opener.ActivateApplication(w!("OpenAI.Codex_2p2nqsd0c76g0!App"), w!("--force-renderer-accessibility"), AO_NONE) }.context("The ChatGPT app is not installed")?;
+    Ok(())
+}
+
+fn find(brain: Brain, mut patience: Duration) -> Result<Open> {
+    let (mut list, name) = (windows_of(brain), brain.name());
+    if list.is_empty() && brain == Brain::ChatGpt && patience.as_secs() >= 3 {
+        open_chatgpt()?;
+        patience = Duration::from_secs(20);
+        let start = Instant::now();
+        while list.is_empty() && start.elapsed() < patience {
+            sleep(Duration::from_millis(300));
+            list = windows_of(brain);
+        }
+    }
+    ensure!(!list.is_empty(), "The {name} app is not open. Open it, pick a chat, then try again");
     let uia = screen::automation()?;
     let start = Instant::now();
     loop {
@@ -98,16 +129,17 @@ fn find(patience: Duration) -> Result<Open> {
                 return Ok(c);
             }
         }
-        ensure!(start.elapsed() < patience, "I can't see a chat in the Claude app. Open one, then try again");
+        ensure!(start.elapsed() < patience || brain != Brain::ChatGpt, "I can't see a chat in the ChatGPT app. Open one. If one is open, quit the ChatGPT app (File > Exit) and send this again. I'll open it so that I can use it");
+        ensure!(start.elapsed() < patience, "I can't see a chat in the {name} app. Open one, then try again");
         list.iter().for_each(|w| wake(*w));
         sleep(Duration::from_millis(250));
     }
 }
 
 /// The address of the open chat.
-pub fn address() -> Option<String> {
+pub fn address(brain: Brain) -> Option<String> {
     screen::com();
-    find(Duration::from_millis(1500)).ok().map(|c| c.address)
+    find(brain, Duration::from_millis(1500)).ok().map(|c| c.address)
 }
 
 fn message(text: &str) -> String {
@@ -128,7 +160,7 @@ fn write(app: &App, c: &Open, text: &str) -> Result<()> {
     let ready = || screen::foreground() == c.window && unsafe { c.text_box.CurrentHasKeyboardFocus() }.is_ok_and(|b| b.as_bool());
     let start = Instant::now();
     while !ready() {
-        ensure!(start.elapsed().as_millis() < 1500, "I could not get to the message box in the Claude app");
+        ensure!(start.elapsed().as_millis() < 1500, "I could not get to the message box in the app");
         sleep(Duration::from_millis(30));
     }
     screen::type_text(&message(text), || app.stopped() || screen::foreground() != c.window).context("The message was not finished")?;
@@ -165,7 +197,7 @@ fn post(app: &App, c: &Open, text: &str) -> Result<()> {
         screen::key("enter")?;
         let start = Instant::now();
         while !written(&c.text_box).is_empty() {
-            ensure!(start.elapsed().as_secs() < 3, "The message is written, but the Claude app did not send it. Press Enter there");
+            ensure!(start.elapsed().as_secs() < 3, "The message is written, but the app did not send it. Press Enter there");
             sleep(Duration::from_millis(50));
         }
         Ok(())
@@ -192,7 +224,8 @@ fn is_linked(linked: Option<&str>, open: Option<&str>, active: bool) -> bool {
 }
 
 fn send(app: &App, text: &str) -> Result<()> {
-    let found = find(Duration::from_secs(3));
+    let brain = app.lock().brain;
+    let found = find(brain, Duration::from_secs(3));
     let active = |app: &App| {
         let s = app.lock();
         s.listener.is_some() || s.app_active() || s.gap.is_some_and(|t| t.elapsed().as_secs() < 20)
@@ -214,7 +247,7 @@ fn send(app: &App, text: &str) -> Result<()> {
             }
         }
     }
-    let c = found.or_else(|_| find(Duration::from_secs(3)))?;
+    let c = found.or_else(|_| find(brain, Duration::from_secs(3)))?;
     app.status("Sending");
     app.resume();
     post(app, &c, text)?;
@@ -226,7 +259,7 @@ fn send(app: &App, text: &str) -> Result<()> {
         for _ in 0..20 {
             sleep(Duration::from_millis(250));
             if let Ok(now) = look_in(&screen::automation()?, c.window)
-                && is_named(&now.address)
+                && (is_named(&now.address) || (brain == Brain::ChatGpt && now.address != c.address))
             {
                 let s = &mut *app.lock();
                 for a in [&mut s.posted, &mut s.linked] {
@@ -277,12 +310,13 @@ mod tests {
 
     /// Writes in the open chat, without sending, and clears it again.
     #[test]
-    #[ignore = "types in the Claude app"]
+    #[ignore = "types in the Claude app, or in the ChatGPT app with PARAGLIDE_CHAT=ChatGPT"]
     fn writes_in_the_open_chat() {
         screen::com();
         let app = App::default();
         let start = Instant::now();
-        let c = find(Duration::from_secs(3)).unwrap();
+        let brain = std::env::var("PARAGLIDE_CHAT").ok().and_then(|n| Brain::from_name(&n)).unwrap_or_default();
+        let c = find(brain, Duration::from_secs(6)).unwrap();
         println!("found {} in {:?}", c.address, start.elapsed());
         let before = screen::foreground();
         let start = Instant::now();

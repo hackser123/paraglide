@@ -2,6 +2,7 @@
 
 mod agent;
 mod blur;
+mod brain;
 mod chat;
 mod glass;
 mod link;
@@ -157,29 +158,39 @@ fn watch_user(app: App) {
     });
 }
 
-/// Checks the Claude sign-in at the start, and keeps checking until there is one.
+/// Checks whether the picked model can be used, and keeps checking until it can.
 fn watch_sign_in(app: App) {
     std::thread::spawn(move || {
-        let mut waiting = false;
+        let (mut checked, mut wait) = (None, 0);
         loop {
-            match agent::signed_in() {
-                Some(true) => {
-                    if waiting {
+            let (brain, via_app, need) = {
+                let s = app.lock();
+                (s.brain, s.via_app, s.need_login)
+            };
+            let new = checked != Some((brain, via_app));
+            if via_app {
+                checked = Some((brain, via_app));
+                app.lock().need_login = false;
+            } else if new || (need && wait == 0) {
+                let access = brain::access(brain);
+                let mut s = app.lock();
+                // The user may have picked another one meanwhile.
+                if s.brain == brain && !s.via_app {
+                    checked = Some((brain, via_app));
+                    s.need_login = access != brain::Access::Ready;
+                    s.missing = access == brain::Access::NotInstalled;
+                    let connected = need && !new && !s.need_login;
+                    drop(s);
+                    if connected {
                         app.log(Who::Claude, "Connected. What should I do?");
+                        ui::find_models(&app);
                     }
-                    app.lock().need_login = false;
-                    app.repaint();
-                    return;
                 }
-                Some(false) => app.lock().need_login = true,
-                None => {
-                    app.log(Who::Note, "Claude Code is not installed. Get it from claude.com/claude-code, then open Paraglide again.");
-                    return;
-                }
+                wait = 8;
+                app.repaint();
             }
-            waiting = true;
-            app.repaint();
-            std::thread::sleep(Duration::from_secs(4));
+            wait = i32::max(wait - 1, 0);
+            std::thread::sleep(Duration::from_millis(500));
         }
     });
 }

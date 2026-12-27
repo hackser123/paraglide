@@ -1,6 +1,7 @@
 //! The floating blob, its status pill, the caption bubbles and the text box.
 
-use crate::agent::{self, Agent};
+use crate::agent::Agent;
+use crate::brain::{self, Brain};
 use crate::shared::{App, Who};
 use crate::motion::{self, Swap};
 use crate::voice::{self, Heard};
@@ -32,6 +33,34 @@ struct Settings {
     aloud: bool,
     /// Which of `EFFORT` is picked. None until the user picks one.
     effort: Option<usize>,
+    /// For Claude and ChatGPT: messages go to the chat in their app, not to one that Paraglide runs.
+    in_app: [bool; 2],
+}
+
+/// The colour that goes with each model.
+fn accent(brain: Brain) -> Color32 {
+    match brain {
+        Brain::Claude => CORAL,
+        Brain::ChatGpt => Color32::from_rgb(16, 163, 127),
+        Brain::Ollama => Color32::from_rgb(205, 205, 212),
+    }
+}
+
+/// Looks up which models there are to pick from.
+pub fn find_models(app: &App) {
+    let (app, brain) = (app.clone(), app.lock().brain);
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let all = brain::models(brain).unwrap_or_default();
+        let mut s = app.lock();
+        if s.brain == brain {
+            s.models = all;
+        }
+        drop(s);
+        app.repaint();
+    });
 }
 
 fn settings_path() -> PathBuf {
@@ -68,6 +97,13 @@ pub struct Panel {
     sliding: bool,
     /// The pointer has moved since then, so it decides the level.
     steering: bool,
+    /// The effort before the slider was used, for when a model is picked instead.
+    kept: Option<usize>,
+    /// The model under the pointer in the row below the slider.
+    aim: Option<Brain>,
+    mark: Swap<Brain>,
+    /// ChatGPT's logo.
+    logo: egui::TextureHandle,
     /// How far the icon has turned into the slider, from 0 to 1.
     morph: f32,
     /// 0 is the top left corner, 1 the top middle, 2 the top right.
@@ -123,21 +159,31 @@ impl Panel {
             speed: saved["speed"].as_str().unwrap_or("Balanced").into(),
             aloud: saved["aloud"].as_bool().unwrap_or(true),
             effort: saved["effort"].as_str().and_then(|e| EFFORT.iter().position(|(n, _)| *n == e)),
+            in_app: [saved["via_app"].as_bool().unwrap_or(true), saved["chatgpt_app"].as_bool().unwrap_or(false)],
         };
         let mut agent = Agent::new(app.clone(), port, token);
-        if let Some(m) = saved["model"].as_str() {
-            agent.model = m.into();
+        for (m, k) in agent.models.iter_mut().zip(["model", "chatgpt_model", "ollama_model"]) {
+            if let Some(v) = saved[k].as_str() {
+                *m = v.into();
+            }
         }
+        agent.brain = saved["brain"].as_str().and_then(Brain::from_name).unwrap_or_default();
         agent.effort = EFFORT[set.effort.unwrap_or(0)].0;
+        #[cfg(debug_assertions)]
+        if let Some(b) = std::env::var("PARAGLIDE_BRAIN").ok().and_then(|n| Brain::from_name(&n)) {
+            agent.brain = b;
+        }
         {
             let mut s = app.lock();
             s.ask_everything = saved["ask_everything"].as_bool().unwrap_or(false);
             s.always_welcome = saved["always_allow"].as_bool().unwrap_or(false);
             s.no_stops = !saved["stop_if_risky"].as_bool().unwrap_or(true);
             s.auto_send = saved["send_spoken"].as_bool().unwrap_or(true);
-            s.via_app = saved["via_app"].as_bool().unwrap_or(true);
+            s.brain = agent.brain;
+            s.via_app = set.in_app.get(agent.brain as usize).copied().unwrap_or(false);
             s.new_effort = set.effort.map(|e| EFFORT[e].0);
         }
+        find_models(&app);
         *sound::SPEAKER.lock().unwrap() = saved["speaker"].as_str().map(String::from);
         screen::no_frame();
         let (tx, rx) = channel();
@@ -171,6 +217,13 @@ impl Panel {
             light: Default::default(),
             sliding: false,
             steering: false,
+            kept: None,
+            aim: None,
+            mark: Swap::default(),
+            logo: {
+                let dots = include_bytes!("chatgpt.alpha").iter().map(|a| Color32::from_white_alpha(*a)).collect();
+                ctx.load_texture("logo", egui::ColorImage::new([128, 128], dots), egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR })
+            },
             morph: 0.0,
             placed: None,
             spoken: 0,
@@ -193,9 +246,14 @@ impl Panel {
             return; // tests must not touch the user's settings
         }
         let s = self.app.lock();
+        // A chat in the app can also have started listening by itself.
+        let mut in_app = self.set.in_app;
+        if let Some(a) = in_app.get_mut(self.agent.brain as usize) {
+            *a = s.via_app;
+        }
         let v = json!({
             "text": self.set.text, "back": self.set.back, "speed": self.set.speed, "aloud": self.set.aloud,
-            "model": self.agent.model, "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "always_allow": s.always_welcome, "send_spoken": s.auto_send, "via_app": s.via_app,
+            "model": self.agent.models[0], "chatgpt_model": self.agent.models[1], "ollama_model": self.agent.models[2], "brain": self.agent.brain.name(), "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "always_allow": s.always_welcome, "send_spoken": s.auto_send, "via_app": in_app[0], "chatgpt_app": in_app[1],
             "speaker": *sound::SPEAKER.lock().unwrap(),
             "effort": self.set.effort.map(|e| EFFORT[e].0)
         });
@@ -268,7 +326,7 @@ impl Panel {
         }
     }
 
-    /// Sends a message to the chat in the Claude app, or to Paraglide's own Claude.
+    /// Sends a message to the chat in the Claude app, or to the model Paraglide runs.
     fn deliver(&mut self, text: &str) {
         if !self.app.lock().via_app {
             self.agent.send(text);
@@ -279,16 +337,29 @@ impl Panel {
         crate::chat::deliver(&self.app, text);
     }
 
-    fn use_app(&mut self, yes: bool) {
+    /// Changes who gets the messages. `app`: the chat in its app, or one that Paraglide runs.
+    fn choose(&mut self, brain: Brain, app: bool) {
         self.agent.stop();
+        self.agent.brain = brain;
+        if let Some(a) = self.set.in_app.get_mut(brain as usize) {
+            *a = app;
+        }
         {
             let mut s = self.app.lock();
-            s.via_app = yes;
+            s.via_app = app && brain != Brain::Ollama;
+            if s.brain != brain {
+                s.models.clear();
+            }
+            s.brain = brain;
+            s.need_login = false;
+            s.missing = false;
+            s.caption = None;
             s.inbox.clear();
             s.listener = None;
             s.linked = None;
             s.status = "Ready".into();
         }
+        find_models(&self.app);
         self.save();
     }
 
@@ -436,6 +507,7 @@ impl Panel {
             if moved < 5.0 && left <= 0.0 {
                 self.sliding = true;
                 self.steering = false;
+                self.kept = self.set.effort;
             } else if left > 0.0 {
                 ctx.request_repaint_after(Duration::from_secs_f64(left));
             }
@@ -444,6 +516,7 @@ impl Panel {
         if demo {
             self.sliding = t % 3.0 > 1.5;
             self.set.effort = Some(if t % 3.0 > 2.2 { 3 } else { 1 });
+            self.agent.brain = Brain::ALL[(t / 3.0) as usize % 3];
         }
 
         // The slider fits in the window as it is, so nothing jumps.
@@ -452,19 +525,31 @@ impl Panel {
         let stop = |level: usize| left + track * level as f32 / (EFFORT.len() - 1) as f32;
         let mut level = self.set.effort.unwrap_or(0);
         let mut goal = stop(level);
+        let place = |b: Brain| center.x + GAP * (b as usize as f32 - 1.0);
         if self.sliding && !demo {
             self.steering |= moved > 5.0;
-            if let Some(p) = at.filter(|_| self.steering) {
+            // Below the slider, the pointer picks a model instead.
+            let below = at.filter(|p| p.y > center.y + 25.0);
+            self.aim = below.and_then(|p| Brain::ALL.into_iter().find(|b| (p.x - place(*b)).abs() < GAP / 2.0));
+            if below.is_some() {
+                self.set.effort = self.kept;
+                level = self.kept.unwrap_or(0);
+                goal = stop(level);
+            } else if let Some(p) = at.filter(|_| self.steering) {
                 goal = p.x.clamp(left, left + track);
                 level = ((goal - left) / track * (EFFORT.len() - 1) as f32).round() as usize;
             }
             if !down {
-                if self.steering {
+                if let Some(b) = self.aim.take() {
+                    if b != self.agent.brain {
+                        self.choose(b, self.set.in_app.get(b as usize).copied().unwrap_or(false));
+                    }
+                } else if self.steering && below.is_none() {
                     self.set_effort(level);
                 }
                 self.sliding = false;
                 goal = stop(level);
-            } else if self.steering {
+            } else if self.steering && below.is_none() {
                 self.set.effort = Some(level);
             }
         }
@@ -475,7 +560,24 @@ impl Panel {
         // The icon itself becomes the knob.
         let c = pos2(egui::lerp(center.x..=knob_x, m), center.y);
 
+        let color = motion::tint(&ctx, ui.scope_id().with("accent"), accent(self.agent.brain));
         if m > 0.0 {
+            // The models, below the slider.
+            let (r, _) = ui.allocate_exact_size(vec2(row.width(), 38.0 * m), Sense::hover());
+            let spot = ui.painter().add(egui::Shape::Noop);
+            let back = egui::Rect::from_center_size(r.center(), vec2(GAP * 3.0 + 6.0, 34.0) * m);
+            glass.faded(ui.painter(), spot, back, (17.0 * m) as u8, DARK, m);
+            for b in Brain::ALL {
+                let hot = motion::fade(&ctx, ui.scope_id().with(b.name()), self.aim == Some(b));
+                let here = motion::fade(&ctx, ui.scope_id().with((b.name(), "here")), b == self.agent.brain);
+                let at = pos2(egui::lerp(center.x..=place(b), m), r.center().y);
+                let mut p = ui.painter().clone();
+                p.multiply_opacity(m);
+                p.circle_filled(at, 14.5, Color32::from_white_alpha((26.0 * here + 40.0 * hot) as u8));
+                p.multiply_opacity(egui::lerp(0.6..=1.0, here.max(hot)));
+                mark(&p, b, self.logo.id(), at, (0.46 + 0.09 * hot) * m, 0.3 + hot, 0.0);
+            }
+
             let bar = egui::Rect::from_center_size(center, vec2(egui::lerp(30.0..=track + 34.0, m), egui::lerp(34.0..=28.0, m)));
             let spot = ui.painter().add(egui::Shape::Noop);
             glass.faded(ui.painter(), spot, bar, 14, DARK, m);
@@ -485,7 +587,7 @@ impl Panel {
             };
             let (a, b) = (egui::lerp(center.x..=left, m), egui::lerp(center.x..=left + track, m));
             line(a, b, Color32::from_white_alpha((45.0 * m) as u8));
-            line(a, c.x, CORAL.gamma_multiply(m));
+            line(a, c.x, color.gamma_multiply(m));
             for i in 0..EFFORT.len() {
                 p.circle_filled(pos2(egui::lerp(center.x..=stop(i), m), center.y), 1.6, Color32::from_white_alpha((150.0 * m) as u8));
             }
@@ -506,21 +608,13 @@ impl Panel {
         let level = ctx.animate_value_with_time(ui.scope_id().with("level"), level, 0.09) * (1.0 - m);
         let k = egui::lerp(1.0..=0.56, m) * (1.0 + 0.5 * level) * lift;
         if level > 0.02 {
-            p.circle_filled(c, 23.0 + 14.0 * level, CORAL.gamma_multiply(0.22 * level.sqrt()));
+            p.circle_filled(c, 23.0 + 14.0 * level, color.gamma_multiply(0.22 * level.sqrt()));
         }
-        for (reach, size, color) in [
-            (12.0, 10.5, Color32::from_rgba_unmultiplied(217, 119, 87, 70)),
-            (10.5, 9.0, CORAL),
-            (7.0, 7.0, Color32::from_rgb(236, 154, 120)),
-        ] {
-            for i in 0..6 {
-                let a = spin + i as f32 * std::f32::consts::TAU / 6.0;
-                p.circle_filled(c + Vec2::angled(a) * (reach + beat) * k, size * k, color);
-            }
-        }
-        p.circle_filled(c, 8.0 * k, Color32::from_rgb(248, 196, 168));
-        let arrow = [vec2(-4.0, -5.5), vec2(5.5, 0.5), vec2(-3.0, 5.5)].map(|v| c + v * k).to_vec();
-        p.add(egui::Shape::convex_polygon(arrow, INK, Stroke::new(1.5 * k, WHITE)));
+        // A new model's icon spins in as the old one shrinks away.
+        let (shown, seen) = self.mark.step(&ctx, Some(self.agent.brain), |a, b| a == b);
+        let mut p = p.clone();
+        p.multiply_opacity(seen);
+        mark(&p, shown.unwrap_or_default(), self.logo.id(), c, k * (0.4 + 0.6 * seen), spin + 2.5 * (1.0 - seen), beat);
 
         if self.sliding || was_sliding {
             return; // letting go of the slider is not a click
@@ -529,7 +623,7 @@ impl Panel {
             self.dragging = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        if r.on_hover_text("Click to type. Hold for effort. Drag to a corner.").clicked() {
+        if r.on_hover_text("Click to type. Hold for effort and models. Drag to a corner.").clicked() {
             self.open = !self.open;
             self.focus = self.open;
             self.settings = false;
@@ -609,15 +703,34 @@ impl Panel {
             return;
         }
         let via = self.app.lock().via_app;
+        let brain = self.agent.brain;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.label("Talk to");
-            if motion::button(ui, "Claude app", via, false).on_hover_text("Uses a chat in the Claude app. No extra sign-in.").clicked() && !via {
-                self.use_app(true);
-            }
-            if motion::button(ui, "Own sign-in", !via, false).on_hover_text("Paraglide runs Claude itself. Connect once.").clicked() && via {
-                self.use_app(false);
+            for (b, tip) in [
+                (Brain::Claude, "Uses your Claude plan"),
+                (Brain::ChatGpt, "Uses your ChatGPT plan"),
+                (Brain::Ollama, "Uses a model that Ollama runs on this computer"),
+            ] {
+                if motion::button(ui, b.name(), brain == b, false).on_hover_text(tip).clicked() && brain != b {
+                    self.choose(b, self.set.in_app.get(b as usize).copied().unwrap_or(false));
+                }
             }
         });
+        if brain != Brain::Ollama {
+            ui.horizontal(|ui| {
+                ui.label("Through");
+                let name = brain.name();
+                for (text, app, tip) in [
+                    (format!("{name} app"), true, format!("Uses the chat that is open in the {name} app. No extra sign-in.")),
+                    ("Own sign-in".into(), false, format!("Paraglide runs {name} itself. Connect once.")),
+                ] {
+                    if motion::button(ui, text, via == app, false).on_hover_text(tip).clicked() && via != app {
+                        self.choose(brain, app);
+                    }
+                }
+            });
+        }
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("speed").width(84.0).selected_text(&self.set.speed).show_ui(ui, |ui| {
                 for s in ["Deliberate", "Balanced", "Fast"] {
@@ -625,17 +738,25 @@ impl Panel {
                 }
             });
             self.apply_speed();
-            let before = self.agent.model.clone();
             // In the Claude app, the model is picked there.
             if !via {
-                egui::ComboBox::from_id_salt("model").width(62.0).selected_text(&before).show_ui(ui, |ui| {
-                for m in ["haiku", "sonnet", "opus"] {
-                    ui.selectable_value(&mut self.agent.model, m.into(), m);
+                let all = self.app.lock().models.clone();
+                let picked = &mut self.agent.models[self.agent.brain as usize];
+                let before = picked.clone();
+                let known = all.iter().find(|m| m.0 == before).map(|m| m.1.as_str());
+                let shown = known.unwrap_or(if before.is_empty() { "Automatic" } else { &before });
+                egui::ComboBox::from_id_salt("model").width(96.0).selected_text(clip(shown, 16)).show_ui(ui, |ui| {
+                    if all.is_empty() {
+                        ui.label("No model that can see the screen");
+                    }
+                    for (id, name) in &all {
+                        ui.selectable_value(picked, id.clone(), name);
+                    }
+                });
+                if *picked != before {
+                    self.agent.restart();
+                    self.save();
                 }
-            });
-            }
-            if self.agent.model != before {
-                self.agent.restart();
             }
             ui.color_edit_button_srgb(&mut self.set.text).on_hover_text("Caption text");
             ui.color_edit_button_srgb(&mut self.set.back).on_hover_text("Caption background");
@@ -669,11 +790,16 @@ impl Panel {
             if motion::button(ui, "Sound", false, false).on_hover_text("Pick the microphone and the speaker").clicked() {
                 self.open_sound();
             }
+            if brain == Brain::Ollama && motion::button(ui, "Sign in", false, false).on_hover_text("Only for models in Ollama's cloud").clicked() && let Err(e) = brain::ollama_sign_in() {
+                self.app.log(Who::Note, format!("{e:#}"));
+            }
             if motion::button(ui, "Quit", false, false).clicked() {
                 self.save();
                 (self.quitting, self.visible) = (true, false);
             }
-            ui.label(RichText::new("Esc twice stops").small().weak()).on_hover_text("Ctrl+Alt+Space shows or hides. Ctrl+Alt+D switches voice and typing.");
+            if brain != Brain::Ollama {
+                ui.label(RichText::new("Esc twice stops").small().weak()).on_hover_text("Ctrl+Alt+Space shows or hides. Ctrl+Alt+D switches voice and typing.");
+            }
         });
     }
 
@@ -687,7 +813,7 @@ impl Panel {
                 gear = icon(ui, Icon::More, Color32::from_white_alpha(35), WHITE, "Settings");
                 let mut draft = self.app.lock().draft.clone();
                 let new_line = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
-                let hint = if busy { "Add to the task or change it" } else { "What should Claude do?" };
+                let hint = if busy { "Add to the task or change it" } else { &format!("What should {} do?", self.agent.brain.name()) };
                 let rows = draft.lines().count().clamp(1, 5);
                 let edit = egui::TextEdit::multiline(&mut draft)
                     .desired_rows(rows)
@@ -712,6 +838,7 @@ impl Panel {
         }
         if gear {
             self.settings = !self.settings;
+            find_models(&self.app);
             self.sound = None;
             self.save();
         }
@@ -757,6 +884,57 @@ fn icon(ui: &mut egui::Ui, which: Icon, fill: Color32, ink: Color32, tip: &str) 
         }
     }
     r.on_hover_text(tip).clicked()
+}
+
+/// How far apart the models are below the slider.
+const GAP: f32 = 48.0;
+
+/// The icon of each model. `k` is its size, `beat` how far it is in its bounce.
+fn mark(p: &egui::Painter, brain: Brain, logo: egui::TextureId, c: Pos2, k: f32, spin: f32, beat: f32) {
+    let around = |i: usize| spin + i as f32 * std::f32::consts::TAU / 6.0;
+    match brain {
+        Brain::Claude => {
+            for (reach, size, color) in [
+                (12.0, 10.5, Color32::from_rgba_unmultiplied(217, 119, 87, 70)),
+                (10.5, 9.0, CORAL),
+                (7.0, 7.0, Color32::from_rgb(236, 154, 120)),
+            ] {
+                for i in 0..6 {
+                    p.circle_filled(c + Vec2::angled(around(i)) * (reach + beat) * k, size * k, color);
+                }
+            }
+            p.circle_filled(c, 8.0 * k, Color32::from_rgb(248, 196, 168));
+            let arrow = [vec2(-4.0, -5.5), vec2(5.5, 0.5), vec2(-3.0, 5.5)].map(|v| c + v * k).to_vec();
+            p.add(egui::Shape::convex_polygon(arrow, INK, Stroke::new(1.5 * k, WHITE)));
+        }
+        Brain::ChatGpt => {
+            p.circle_filled(c, (21.5 + beat) * k, Color32::from_white_alpha(60));
+            p.circle_filled(c, (19.5 + 0.5 * beat) * k, WHITE);
+            let mut m = egui::Mesh::with_texture(logo);
+            let half = (13.0 + 0.4 * beat) * k;
+            m.add_rect_with_uv(egui::Rect::from_center_size(c, Vec2::splat(2.0 * half)), egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::BLACK);
+            m.rotate(egui::emath::Rot2::from_angle(spin), c);
+            p.add(m);
+        }
+        // A llama. It nods instead of spinning.
+        Brain::Ollama => {
+            let c = c + vec2(0.0, (1.5 + 1.2 * beat) * k);
+            let oval = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
+                p.add(egui::Shape::ellipse_filled(c + vec2(x, y) * k, vec2(w, h) * k, color));
+            };
+            for x in [-8.0, 8.0] {
+                oval(x, -14.5, 4.6, 9.0, WHITE);
+                oval(x, -14.0, 2.0, 5.5, Color32::from_rgb(170, 165, 165));
+            }
+            oval(0.0, 1.0, 16.0, 17.5, WHITE);
+            for x in [-8.5, 8.5] {
+                oval(x, -2.5, 2.1, 2.4, INK);
+            }
+            oval(0.0, 4.5, 7.6, 5.8, Color32::from_rgb(214, 208, 206));
+            oval(0.0, 3.0, 2.2, 1.6, INK);
+            p.line_segment([c + vec2(0.0, 4.0) * k, c + vec2(0.0, 7.0) * k], Stroke::new(1.3 * k, INK));
+        }
+    }
 }
 
 const DARK: Color32 = Color32::from_rgb(22, 22, 24);
@@ -863,7 +1041,7 @@ impl eframe::App for Panel {
             // The status pill, with Stop inside it.
             let effort = format!("Effort: {}", EFFORT[self.set.effort.unwrap_or(0)].1);
             let sliding = self.morph > 0.35;
-            let word = if sliding { effort } else if status == "Ready" && listening { "Listening".into() } else { status };
+            let word = if let Some(b) = self.aim { b.name().into() } else if sliding { effort } else if status == "Ready" && listening { "Listening".into() } else { status };
             let busy = busy && !sliding;
             let (word, plain) = self.word.step(&ctx, Some(word), |a, b| a == b);
             let galley = ui.painter().layout_no_wrap(word.unwrap_or_default(), FontId::proportional(10.5), WHITE);
@@ -895,10 +1073,12 @@ impl eframe::App for Panel {
             ui.add_space(4.0 * joining);
             glass.card(ui, "login", DARK, 16, PAD, joining, |ui| {
                 ui.set_width(180.0);
-                ui.label(RichText::new("Connect your Claude account").size(12.0));
-                if ui.add(egui::Button::new(RichText::new("Connect").size(12.0).color(WHITE)).fill(CORAL)).clicked() {
-                    match agent::sign_in() {
-                        Ok(()) => self.app.log(Who::Note, "Finish signing in in your browser. I'll notice when it's done."),
+                let (brain, missing) = (self.agent.brain, self.app.lock().missing);
+                let (what, button) = brain::card(brain, missing);
+                ui.label(RichText::new(what).size(12.0));
+                if ui.add(egui::Button::new(RichText::new(button).size(12.0).color(WHITE)).fill(CORAL)).clicked() {
+                    match brain::connect(brain, missing) {
+                        Ok(next) => self.app.log(Who::Note, next),
                         Err(e) => self.app.log(Who::Note, format!("{e:#}")),
                     }
                 }
@@ -1009,6 +1189,8 @@ mod tests {
             let ctx = egui::Context::default();
             let mut panel = Panel::new(&ctx, App::default(), 0, String::new());
             (panel.set.effort, panel.open) = (Some(0), false);
+            panel.set.in_app = [true, false];
+            panel.choose(Brain::Claude, true);
             panel.app.lock().new_effort = None;
             let mut m = Mouse { ctx, panel, now: 0.0 };
             m.run(0.1, vec![]);
@@ -1073,6 +1255,32 @@ mod tests {
         assert_eq!(m.panel.app.lock().new_effort, Some("max"));
         m.run(0.6, vec![]);
         assert_eq!(m.panel.morph, 0.0);
+    }
+
+    #[test]
+    fn a_model_is_picked_below_the_slider() {
+        let mut m = Mouse::new();
+        m.go(145.0);
+        m.button(145.0, true, 0.8);
+        let to = |m: &mut Mouse, x: f32, y: f32| m.run(0.1, vec![egui::Event::PointerMoved(pos2(x, y))]);
+        // Past the slider on the way, which must not count.
+        to(&mut m, 185.0, 40.0);
+        assert_eq!(m.panel.set.effort, Some(3));
+        to(&mut m, 145.0 + GAP, 68.0);
+        assert_eq!((m.panel.aim, m.panel.set.effort), (Some(Brain::Ollama), Some(0)));
+        to(&mut m, 145.0, 68.0);
+        let up = egui::Event::PointerButton { pos: pos2(145.0, 68.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+        m.run(0.6, vec![up]);
+        assert_eq!((m.panel.agent.brain, m.panel.aim, m.panel.set.effort), (Brain::ChatGpt, None, Some(0)));
+        let (via, brain) = { let s = m.panel.app.lock(); (s.via_app, s.brain) };
+        assert!(!via && brain == Brain::ChatGpt && !m.panel.open && !m.panel.sliding);
+        // Back to Claude, the way it was used before.
+        m.panel.choose(Brain::Claude, true);
+        assert!(m.panel.app.lock().via_app);
+        m.panel.choose(Brain::ChatGpt, true);
+        assert!(m.panel.app.lock().via_app && m.panel.set.in_app == [true, true]);
+        m.panel.choose(Brain::Ollama, false);
+        assert!(!m.panel.app.lock().via_app && m.panel.set.in_app == [true, true]);
     }
 
     #[test]

@@ -1,6 +1,8 @@
+//! Carries the user's messages to the picked model. ChatGPT and Ollama are in brain.rs.
 //! Talks to Claude through the Claude Code program on this computer, so it uses
 //! the signed-in Claude plan. No API key is read, stored or sent.
 
+use crate::brain::{Brain, Job, Memory};
 use crate::shared::{App, Who};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -8,12 +10,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-const NO_WINDOW: u32 = 0x0800_0000;
-const NEW_CONSOLE: u32 = 0x0000_0010;
+pub const NO_WINDOW: u32 = 0x0800_0000;
+pub const NEW_CONSOLE: u32 = 0x0000_0010;
 
-const PROMPT: &str = "You are Paraglide, an assistant that operates the user's Windows computer for them. \
+pub const PROMPT: &str = "You are Paraglide, an assistant that operates the user's Windows computer for them. \
 The user types or speaks to you in a small panel, and may add to or change the task at any time.
 
 ";
@@ -44,10 +47,16 @@ pub struct Agent {
     app: App,
     port: u16,
     token: String,
-    pub model: String,
+    pub brain: Brain,
+    /// The picked model of each brain. Empty means it decides itself.
+    pub models: [String; 3],
     pub effort: &'static str,
     proc: Option<(Child, ChildStdin)>,
     session: Arc<Mutex<Option<String>>>,
+    /// For ChatGPT and Ollama.
+    memory: Arc<Mutex<Memory>>,
+    child: Arc<Mutex<Option<Child>>>,
+    turn: Arc<AtomicU64>,
 }
 
 pub fn claude_path() -> PathBuf {
@@ -59,7 +68,7 @@ pub fn claude_path() -> PathBuf {
     if local.exists() { local } else { "claude.exe".into() }
 }
 
-fn own_exe() -> Result<PathBuf> {
+pub fn own_exe() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     // Test programs live in target/debug/deps, next to the app itself.
     Ok(if cfg!(test) { exe.with_file_name("../paraglide.exe") } else { exe })
@@ -92,7 +101,7 @@ pub fn sign_in() -> Result<()> {
 
 impl Agent {
     pub fn new(app: App, port: u16, token: String) -> Self {
-        Agent { app, port, token, model: "opus".into(), effort: "low", proc: None, session: Default::default() }
+        Agent { app, port, token, brain: Brain::Claude, models: ["opus".into(), String::new(), String::new()], effort: "low", proc: None, session: Default::default(), memory: Default::default(), child: Default::default(), turn: Default::default() }
     }
 
     pub fn send(&mut self, text: &str) {
@@ -102,12 +111,42 @@ impl Agent {
             self.app.halt();
         }
         self.app.resume();
+        if self.brain != Brain::Claude {
+            self.send_other(text);
+            return;
+        }
         if let Err(e) = self.try_send(text) {
             self.kill();
             self.app.lock().busy = false;
             self.app.status("Ready");
             self.app.log(Who::Note, format!("Could not reach Claude Code: {e:#}"));
         }
+    }
+
+    fn send_other(&mut self, text: &str) {
+        {
+            let mut s = self.app.lock();
+            if s.busy {
+                // It gets this with the result of its next step, or right after its turn.
+                s.extra.push(text.into());
+                return;
+            }
+            s.busy = true;
+        }
+        self.app.status("Thinking");
+        let job = Job {
+            app: self.app.clone(),
+            port: self.port,
+            token: self.token.clone(),
+            model: self.models[self.brain as usize].clone(),
+            effort: self.effort,
+            memory: self.memory.clone(),
+            child: self.child.clone(),
+            now: self.turn.clone(),
+            turn: self.turn.fetch_add(1, Ordering::SeqCst) + 1,
+        };
+        let (brain, text) = (self.brain, text.to_string());
+        std::thread::spawn(move || job.run(brain, text));
     }
 
     fn try_send(&mut self, text: &str) -> Result<()> {
@@ -145,7 +184,7 @@ impl Agent {
             // No file, shell or web tools: only the two screen tools, which carry the risk check.
             .args(["--restricted", "--strict-mcp-config", "--tools", "", "--disable-slash-commands"])
             .args(["--allowedTools", "mcp__screen__look,mcp__screen__act", "--permission-prompts", "none"])
-            .args(["--model", &self.model, "--effort", self.effort, "--system-prompt", &format!("{PROMPT}{RULES}")])
+            .args(["--model", &self.models[0], "--effort", self.effort, "--system-prompt", &format!("{PROMPT}{RULES}")])
             .args(["--mcp-config", &config.to_string()])
             .env("ENABLE_TOOL_SEARCH", "false")
             .env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0")
@@ -192,6 +231,11 @@ impl Agent {
     }
 
     fn kill(&mut self) {
+        self.turn.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         if let Some((mut c, _)) = self.proc.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -202,13 +246,18 @@ impl Agent {
     pub fn stop(&mut self) {
         self.app.halt();
         self.kill();
-        self.app.lock().busy = false;
+        {
+            let mut s = self.app.lock();
+            s.busy = false;
+            s.extra.clear();
+        }
         self.app.status("Stopped");
     }
 
     pub fn new_chat(&mut self) {
         self.stop();
         *self.session.lock().unwrap() = None;
+        *self.memory.lock().unwrap() = Memory::default();
         self.app.lock().log.clear();
         self.app.status("Ready");
     }
