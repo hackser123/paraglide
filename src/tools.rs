@@ -2,6 +2,7 @@
 
 use crate::brain::Brain;
 use crate::pointer;
+use crate::react::{self, Picture};
 use crate::risk::{self, Control, Verdict, clip};
 use crate::screen::{self, View};
 use crate::shared::{App, Who};
@@ -20,6 +21,8 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 struct Hands {
     view: Option<View>,
     monitor: usize,
+    /// The latest full screenshot, to look up colours in.
+    seen: Option<Picture>,
 }
 
 /// Starts the tool server on this computer only. Returns its port.
@@ -201,6 +204,7 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
     let result = admit(app, conn).and_then(|_| match msg["params"]["name"].as_str() {
         Some("look") => look(&mut h, args),
         Some("act") => act(app, &mut h, args),
+        Some("react") => react(app, &mut h, args),
         _ => Err(anyhow!("unknown tool")),
     });
     let mut added = if conn.from_app { vec![] } else { std::mem::take(&mut app.lock().extra) };
@@ -319,6 +323,21 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
 }
 
 fn tool_list() -> Value {
+    let step = json!({"type": "object", "required": ["do", "risky"], "properties": {
+                    "do": {"type": "string", "description": "move hovers, for menus that open on hover", "enum": ["click", "move", "drag", "scroll", "type", "key", "open_url", "wait"]},
+                    "x": {"type": "number"}, "y": {"type": "number"},
+                    "to_x": {"type": "number", "description": "drag: end point"}, "to_y": {"type": "number"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                    "clicks": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "target": {"type": "string", "description": "click and drag: what is at that point, for example 'Send button'"},
+                    "amount": {"type": "integer", "description": "scroll: wheel notches, positive is down"},
+                    "text": {"type": "string", "description": "type: the text. A newline presses Enter."},
+                    "keys": {"type": "string", "description": "key: for example 'ctrl+l', 'enter', 'win', 'pagedown'. With ms it is held down that long, for example 'w' to walk in a game"},
+                    "url": {"type": "string", "description": "open_url: an http or https link for the default browser"},
+                    "ms": {"type": "integer", "description": "wait: up to 10000. key: how long to hold it"},
+                    "risky": {"type": "boolean", "description": "true if this step sends, buys, deletes, installs, agrees to, or changes something that is hard to undo"},
+                    "why": {"type": "string", "description": "when risky: what will happen, in plain words for the user"}
+                }});
     json!([
         {
             "name": "look",
@@ -334,29 +353,35 @@ fn tool_list() -> Value {
             "description": "Do one or more steps in order, then return a new screenshot. Group steps whose outcome you can predict. Steps stop at the first failure. Risky steps pause until the user answers.",
             "inputSchema": {"type": "object", "required": ["steps"], "properties": {"steps": {
                 "type": "array", "minItems": 1, "maxItems": 20,
-                "items": {"type": "object", "required": ["do", "risky"], "properties": {
-                    "do": {"type": "string", "description": "move hovers, for menus that open on hover", "enum": ["click", "move", "drag", "scroll", "type", "key", "open_url", "wait"]},
-                    "x": {"type": "number"}, "y": {"type": "number"},
-                    "to_x": {"type": "number", "description": "drag: end point"}, "to_y": {"type": "number"},
-                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                    "clicks": {"type": "integer", "minimum": 1, "maximum": 3},
-                    "target": {"type": "string", "description": "click and drag: what is at that point, for example 'Send button'"},
-                    "amount": {"type": "integer", "description": "scroll: wheel notches, positive is down"},
-                    "text": {"type": "string", "description": "type: the text. A newline presses Enter."},
-                    "keys": {"type": "string", "description": "key: for example 'ctrl+l', 'enter', 'win', 'pagedown'. With ms it is held down that long, for example 'w' to walk in a game"},
-                    "url": {"type": "string", "description": "open_url: an http or https link for the default browser"},
-                    "ms": {"type": "integer", "description": "wait: up to 10000. key: how long to hold it"},
-                    "risky": {"type": "boolean", "description": "true if this step sends, buys, deletes, installs, agrees to, or changes something that is hard to undo"},
-                    "why": {"type": "string", "description": "when risky: what will happen, in plain words for the user"}
-                }}
+                "items": step
             }}}
+        },
+        {
+            "name": "react",
+            "description": "Watch the screen and react by itself, many times a second, without waiting for you. Give rules from the latest screenshot: what to watch for, and what to do then. Use it for games, moving targets, timing, and waiting until something loads. It returns when all rules are used up or the time is over, with a new screenshot. A rule without steps ends the watching as soon as it is met. Every step is checked as in act.",
+            "inputSchema": {"type": "object", "required": ["rules"], "properties": {
+                "rules": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "required": ["when"], "properties": {
+                    "when": {"type": "string", "enum": ["appears", "gone", "changes"], "description": "appears and gone are about a colour. changes is about the whole region"},
+                    "like": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "x, y in the latest screenshot of a spot with the colour to watch for. Better than guessing a colour"},
+                    "colour": {"type": "string", "description": "instead of like, for example '#ff8800'"},
+                    "tolerance": {"type": "integer", "description": "how far the colour may differ, 0 to 120. Default 30"},
+                    "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "left, top, right, bottom in the full screenshot. Keep it small, so nothing else matches"},
+                    "steps": {"type": "array", "maxItems": 5, "items": step, "description": "as in act. A click, move or scroll without x and y goes to where the colour was found, so it can follow a moving target"},
+                    "times": {"type": "integer", "description": "how often it may fire, up to 200. Default 1"},
+                    "pause": {"type": "integer", "description": "ms to wait before it may fire again. Default 150"}
+                }}},
+                "until": {"type": "string", "enum": ["all", "any"], "description": "any: end as soon as one rule is used up"},
+                "ms": {"type": "integer", "description": "how long to watch, up to 60000. Default 10000"}
+            }}
         }
     ])
 }
 
 fn picture(r: RECT) -> Result<Value> {
-    let data = base64::engine::general_purpose::STANDARD.encode(screen::capture(r)?);
-    Ok(json!({"type": "image", "data": data, "mimeType": "image/jpeg"}))
+    Ok(image(&screen::capture(r)?))
+}
+fn image(jpeg: &[u8]) -> Value {
+    json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(jpeg), "mimeType": "image/jpeg"})
 }
 fn text(t: impl Into<String>) -> Value {
     json!({"type": "text", "text": t.into()})
@@ -380,6 +405,8 @@ fn look(h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
     let v = View::new(r);
     h.view = Some(v);
     let front = screen::foreground();
+    let (jpeg, seen) = screen::photo(r)?;
+    h.seen = Some(seen);
     let window = if screen::is_ours(front) { "(the user's control panel)".into() } else { screen::title(front) };
     Ok(vec![
         text(format!(
@@ -389,7 +416,7 @@ fn look(h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
             v.shown_w,
             v.shown_h
         )),
-        picture(r)?,
+        image(&jpeg),
     ])
 }
 
@@ -400,6 +427,9 @@ fn act(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
     let mut done = vec![];
     let mut failed = false;
     for (i, s) in steps.iter().enumerate() {
+        if i > 0 && steps[i - 1]["do"] != "wait" {
+            sleep(Duration::from_millis(80));
+        }
         match step(app, h, s) {
             Ok(m) => done.push(format!("{}. {m}", i + 1)),
             Err(e) => {
@@ -423,6 +453,166 @@ fn act(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
         Err(e) if failed => out.push(text(format!("No screenshot: {e:#}"))),
         Err(e) => return Err(e),
     }
+    Ok(out)
+}
+
+/// One thing to watch for, and what to do then.
+struct Rule<'a> {
+    /// None: any change.
+    colour: Option<[u8; 3]>,
+    gone: bool,
+    tolerance: u8,
+    /// In the screenshot: left, top, width and height.
+    part: [i32; 4],
+    steps: &'a [Value],
+    pause: Duration,
+    limit: u64,
+    fired: u64,
+    last: Option<Instant>,
+    before: Option<Picture>,
+}
+
+fn rule<'a>(h: &Hands, v: View, r: &'a Value) -> Result<Rule<'a>> {
+    let n: Vec<f64> = r["region"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_else(|| vec![0.0, 0.0, v.shown_w as f64, v.shown_h as f64]);
+    ensure!(n.len() == 4, "region needs four numbers");
+    let (l, t) = (n[0].clamp(0.0, v.shown_w as f64) as i32, n[1].clamp(0.0, v.shown_h as f64) as i32);
+    let (w, hi) = ((n[2] as i32).min(v.shown_w) - l, (n[3] as i32).min(v.shown_h) - t);
+    ensure!(w > 0 && hi > 0, "region is empty");
+    let colour = if let Some(p) = r["like"].as_array() {
+        let at = |i: usize| p.get(i).and_then(Value::as_f64).filter(|n| *n >= 0.0).map(|n| n as usize);
+        let (x, y) = at(0).zip(at(1)).context("like needs x and y")?;
+        Some(h.seen.as_ref().and_then(|s| s.colour(x, y)).context("like is outside the screenshot")?)
+    } else if let Some(c) = r["colour"].as_str() {
+        Some(react::hex(c).context("colour must look like #ff8800")?)
+    } else {
+        None
+    };
+    let when = r["when"].as_str().unwrap_or("");
+    ensure!(["appears", "gone", "changes"].contains(&when), "when must be appears, gone or changes");
+    ensure!(when == "changes" || colour.is_some(), "give like or colour");
+    let steps = r["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+    ensure!(steps.len() <= 5, "give at most 5 steps per rule");
+    Ok(Rule {
+        colour: colour.filter(|_| when != "changes"),
+        gone: when == "gone",
+        tolerance: r["tolerance"].as_u64().unwrap_or(30).min(120) as u8,
+        part: [l, t, w, hi],
+        steps,
+        pause: Duration::from_millis(r["pause"].as_u64().unwrap_or(150)),
+        // Without steps it only waits for something, so once is enough.
+        limit: if steps.is_empty() { 1 } else { r["times"].as_u64().unwrap_or(1).clamp(1, 200) },
+        fired: 0,
+        last: None,
+        before: None,
+    })
+}
+
+impl Rule<'_> {
+    /// Some if it is time to act: where the thing was found, in the screenshot.
+    fn check(&mut self, v: View) -> Result<Option<(f64, f64)>> {
+        let [l, t, w, h] = self.part;
+        let at = |x: i32, y: i32| (v.left + (x as i64 * v.width as i64 / v.shown_w as i64) as i32, v.top + (y as i64 * v.height as i64 / v.shown_h as i64) as i32);
+        let ((left, top), (right, bottom)) = (at(l, t), at(l + w, t + h));
+        let now = screen::snap(RECT { left, top, right: right.max(left + 1), bottom: bottom.max(top + 1) }, w, h)?;
+        let middle = (l as f64 + w as f64 / 2.0, t as f64 + h as f64 / 2.0);
+        let Some(c) = self.colour else {
+            let Some(b) = &self.before else {
+                self.before = Some(now);
+                return Ok(None);
+            };
+            let changed = now.changed(b);
+            if changed {
+                self.before = None; // the next look is the new normal
+            }
+            return Ok(changed.then_some(middle));
+        };
+        // A few stray pixels do not count.
+        let found = now.find(c, self.tolerance).filter(|(n, ..)| *n >= 12.min((w * h) as usize));
+        Ok(match found {
+            Some((_, x, y)) if !self.gone => Some(((l + x as i32) as f64, (t + y as i32) as f64)),
+            None if self.gone => Some(middle),
+            _ => None,
+        })
+    }
+}
+
+/// Watches the screen and acts by itself, because asking the model takes seconds.
+/// Every step still passes the same checks as in `act`.
+fn react(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
+    struct Slow;
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            pointer::QUICK.store(false, Ordering::Relaxed);
+        }
+    }
+    let v = h.view.context("call look first")?;
+    let list = args["rules"].as_array().context("rules is missing")?;
+    ensure!((1..=8).contains(&list.len()), "give 1 to 8 rules");
+    let mut rules = list.iter().map(|r| rule(h, v, r)).collect::<Result<Vec<_>>>()?;
+    let time = Duration::from_millis(args["ms"].as_u64().unwrap_or(10_000).clamp(100, 60_000));
+    screen::hide_from_capture();
+    refocus(app);
+    app.status("Watching");
+    let (start, front) = (Instant::now(), screen::foreground());
+    let mut said: Vec<String> = vec![];
+    pointer::QUICK.store(true, Ordering::Relaxed);
+    let _slow = Slow;
+    let end = 'watch: loop {
+        for i in 0..rules.len() {
+            if app.stopped() {
+                bail!("{}\nThe user pressed Stop.", said.join("\n"));
+            }
+            if start.elapsed() >= time {
+                break 'watch "The time is up.".to_string();
+            }
+            {
+                let s = app.lock();
+                if !s.extra.is_empty() || !s.inbox.is_empty() {
+                    break 'watch "Stopped, because the user said something.".into();
+                }
+            }
+            let now = screen::foreground();
+            if now != front && !screen::is_ours(now) {
+                break 'watch "Stopped, because another window came to the front.".into();
+            }
+            if let Err(e) = yield_to_user(app) {
+                break 'watch format!("Stopped: {e:#}.");
+            }
+            let r = &mut rules[i];
+            if r.fired >= r.limit || r.last.is_some_and(|t| t.elapsed() < r.pause) {
+                continue;
+            }
+            let Some((x, y)) = r.check(v)? else { continue };
+            r.fired += 1;
+            let seen = start.elapsed();
+            for s in r.steps {
+                let mut s = s.clone();
+                // Without a place, a step goes where the thing was found.
+                if ["click", "move", "scroll"].iter().any(|d| s["do"] == *d) && s["x"].is_null() && s["y"].is_null() {
+                    (s["x"], s["y"]) = (json!(x), json!(y));
+                }
+                if let Err(e) = step(app, h, &s) {
+                    said.push(format!("Rule {}: NOT DONE: {e:#}", i + 1));
+                    break 'watch "Stopped, because a step failed.".into();
+                }
+            }
+            app.status("Watching");
+            r.last = Some(Instant::now());
+            if said.len() < 40 {
+                said.push(format!("{:.2} s: rule {} at ({x:.0}, {y:.0}), done in {:.2} s", seen.as_secs_f64(), i + 1, (start.elapsed() - seen).as_secs_f64()));
+            }
+        }
+        if rules.iter().any(|r| r.fired >= r.limit && (r.steps.is_empty() || args["until"] == "any")) || rules.iter().all(|r| r.fired >= r.limit) {
+            break "Finished.".into();
+        }
+        sleep(Duration::from_millis(5));
+    };
+    if app.stopped() {
+        bail!("{}\nThe user pressed Stop.", said.join("\n"));
+    }
+    let counts = rules.iter().enumerate().map(|(i, r)| format!("rule {} fired {} of {}", i + 1, r.fired, r.limit)).collect::<Vec<_>>().join(", ");
+    let mut out = vec![text(format!("{end} {counts}.\n{}", said.join("\n")))];
+    out.extend(look(h, &json!({}))?);
     Ok(out)
 }
 
@@ -516,7 +706,8 @@ fn hands_on(app: &App, p: POINT, f: impl FnOnce() -> Result<()>) -> Result<()> {
             yield_to_user(app)?;
             app.injecting.store(true, Ordering::SeqCst);
             let r = f();
-            sleep(Duration::from_millis(60));
+            // So that our own click is not taken for one by the user.
+            sleep(Duration::from_millis(if pointer::quick() { 45 } else { 60 }));
             app.injecting.store(false, Ordering::SeqCst);
             r
         },
@@ -659,7 +850,6 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
         }
         other => bail!("unknown step \"{other}\""),
     };
-    sleep(Duration::from_millis(80));
     Ok(said)
 }
 
@@ -913,6 +1103,33 @@ mod tests {
             let r = talk(&app, &conn, &msg, Duration::from_millis(1));
             assert_eq!(r.contains("Stop calling"), i == QUIET, "{i}: {r}");
         }
+    }
+
+    /// Hits red squares that pop up in a window called "Reaction test". It writes down how long each one was there.
+    #[test]
+    #[ignore]
+    fn real_reactions() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use windows::core::w;
+        screen::dpi_aware();
+        screen::com();
+        pointer::start();
+        let app = App::default();
+        let port = serve(app.clone(), "t".into()).unwrap();
+        let mut c = connect(port, "t");
+        let win = unsafe { FindWindowW(None, w!("Reaction test")) }.expect("open the test window first");
+        app.last_window.store(win.0 as isize, Ordering::SeqCst);
+        screen::activate(win);
+        sleep(Duration::from_millis(400));
+        assert!(!call(&mut c, "look", json!({})).0);
+        let hit = json!({"do": "click", "target": "red square", "risky": false});
+        let (bad, t) = call(&mut c, "react", json!({"ms": 20000, "rules": [{"when": "appears", "colour": "#ff0000", "region": [0, 0, 700, 600], "times": 12, "steps": [hit]}]}));
+        println!("{t}");
+        assert!(!bad && t.contains("Finished") && t.contains("fired 12 of 12"));
+        // Only waiting, and a wrong rule.
+        let (_, t) = call(&mut c, "react", json!({"ms": 300, "rules": [{"when": "appears", "colour": "#00ff00", "region": [0, 0, 700, 600]}]}));
+        assert!(t.contains("time is up"), "{t}");
+        assert!(call(&mut c, "react", json!({"rules": [{"when": "appears"}]})).0);
     }
 
     /// Clicks for real in the test window whose title is "Freefall test". Moves the mouse.

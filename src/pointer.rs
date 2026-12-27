@@ -5,7 +5,7 @@
 use crate::screen::cursor;
 use anyhow::{Result, ensure};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -23,6 +23,12 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// How long the pointer takes to travel, in milliseconds.
 pub static TRAVEL: AtomicU64 = AtomicU64::new(180);
+/// While reacting, every millisecond counts: no travel, and hardly any wait for the mouse.
+pub static QUICK: AtomicBool = AtomicBool::new(false);
+
+pub fn quick() -> bool {
+    QUICK.load(Ordering::Relaxed)
+}
 
 fn at() -> MutexGuard<'static, Option<(i32, i32)>> {
     AT.lock().unwrap_or_else(|e| e.into_inner())
@@ -184,6 +190,9 @@ pub fn hide() {
 
 /// Moves Claude's pointer smoothly. The user's mouse stays where it is.
 pub fn glide(to: POINT) {
+    if quick() {
+        return put(to.x, to.y);
+    }
     let from = *at();
     let (fx, fy) = from.unwrap_or_else(|| {
         let c = cursor();
@@ -216,10 +225,10 @@ pub fn borrow<T>(stop: impl Fn() -> bool, f: impl FnOnce() -> Result<T>) -> Resu
     // Never grab it mid-movement or while the user holds a button.
     let start = Instant::now();
     let (mut last, mut still) = (cursor(), Instant::now());
-    while still.elapsed() < Duration::from_millis(120) {
+    while still.elapsed() < Duration::from_millis(if quick() { 15 } else { 120 }) {
         ensure!(!stop(), "stopped by the user");
         ensure!(start.elapsed() < Duration::from_secs(20), "the user is busy with the mouse. Wait, then look again");
-        sleep(Duration::from_millis(10));
+        sleep(Duration::from_millis(5));
         let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0);
         let now = cursor();
         if held || now != last {
@@ -228,7 +237,7 @@ pub fn borrow<T>(stop: impl Fn() -> bool, f: impl FnOnce() -> Result<T>) -> Resu
     }
     let r = f();
     // Some apps check where the mouse is just after the click.
-    sleep(Duration::from_millis(60));
+    sleep(Duration::from_millis(if quick() { 20 } else { 60 }));
     unsafe {
         let _ = SetCursorPos(last.x, last.y);
     }

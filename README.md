@@ -27,7 +27,7 @@ Claude and ChatGPT each work in two ways. Pick one under **...** > **Through**.
 
 ### ChatGPT
 
-**Own sign-in** uses OpenAI's own Codex program, which comes with the ChatGPT app for Windows, and your ChatGPT plan's limits. Paraglide never sees your password.
+**Own sign-in** uses OpenAI's own Codex program, which comes with the ChatGPT app for Windows, and your ChatGPT plan's limits. It uses OpenAI's Fast option, which uses up the limits sooner with some models. Paraglide never sees your password.
 
 **ChatGPT app** needs Paraglide's tools added once. Run this with the `codex` program, then restart the ChatGPT app:
 
@@ -92,8 +92,9 @@ For good accuracy, turn on **Settings > Privacy & security > Speech > Online spe
 ## Good to know
 
 - While it works, screenshots of your screen go to Claude, or to OpenAI if you picked ChatGPT. Close anything private first.
-- It takes a new screenshot after each group of steps. It does not watch live video as Skydive does, so it is slower.
+- The model needs seconds to think about each new screenshot. For anything that moves or is timed, it tells Paraglide what to watch for, and Paraglide reacts by itself, in about a tenth of a second in tests. It watches for colours and for changes, so it can miss things that need reading or understanding.
 - It cannot control apps that run as administrator.
+- After an update, the first start can take up to half a minute while a virus scanner checks the new file.
 - It is for your own use. Anthropic does not allow offering Claude plan sign-in to other people through your own app.
 
 ## Build

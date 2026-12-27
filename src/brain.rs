@@ -4,11 +4,12 @@
 use crate::agent::{NEW_CONSOLE, NO_WINDOW, PROMPT, RULES, own_exe};
 use crate::shared::{App, Who};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -272,8 +273,11 @@ impl Job {
         let dir = std::env::temp_dir().join("paraglide");
         std::fs::create_dir_all(&dir)?;
         let thread = self.memory.lock().unwrap().thread.clone();
+        // It sees the screen right away, which saves it a step.
+        let shot = Shot(dir.join(format!("screen-{}.jpg", std::process::id())));
+        let seen = self.first_look().and_then(|jpeg| Ok(std::fs::write(&shot.0, jpeg)?)).is_ok();
         let mut c = codex()?;
-        c.args(codex_args(&own_exe()?.to_string_lossy(), &self.model, self.effort, thread.as_deref()))
+        c.args(codex_args(&own_exe()?.to_string_lossy(), &self.model, self.effort, thread.as_deref(), seen.then_some(shot.0.as_path())))
             .env("PARAGLIDE_PORT", self.port.to_string())
             .env("PARAGLIDE_TOKEN", &self.token)
             .current_dir(dir)
@@ -296,9 +300,11 @@ impl Job {
             all
         });
         let mut result = None;
+        #[cfg(test)]
+        let began = std::time::Instant::now();
         for l in BufReader::new(from).lines().map_while(Result::ok) {
             #[cfg(test)]
-            println!("{}", crate::risk::clip(&l, 400));
+            println!("{:?} {}", began.elapsed(), crate::risk::clip(&l, 700));
             if self.over() {
                 break;
             }
@@ -321,6 +327,19 @@ impl Job {
             }
             None => bail!("Codex stopped. {}", crate::risk::clip(errors.join().unwrap_or_default().trim(), 300)),
         }
+    }
+
+    fn first_look(&self) -> Result<Vec<u8>> {
+        let mut t = Tools::connect(self.port, &self.token)?;
+        let r = t.ask("tools/call", json!({"name": "look", "arguments": {}}))?;
+        // Something the user added just now came along. Keep it for the next step.
+        for t in r["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()) {
+            if let Some(more) = t.strip_prefix("The user added in Paraglide:\n") {
+                self.app.lock().extra.push(more.into());
+            }
+        }
+        let data = r["content"].as_array().into_iter().flatten().find_map(|c| c["data"].as_str()).context("no picture")?;
+        Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
     }
 
     fn end_child(&self) {
@@ -437,7 +456,7 @@ fn shorten(m: &mut Vec<Value>) {
 }
 
 /// Everything but the two screen tools is switched off: no shell, files, web, apps or plugins.
-fn codex_args(exe: &str, model: &str, effort: &str, thread: Option<&str>) -> Vec<String> {
+fn codex_args(exe: &str, model: &str, effort: &str, thread: Option<&str>, shot: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = vec!["exec".into()];
     a.extend(thread.map(|_| "resume".into()));
     a.extend(["--json", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"].map(String::from));
@@ -459,6 +478,8 @@ fn codex_args(exe: &str, model: &str, effort: &str, thread: Option<&str>) -> Vec
         ("mcp_servers.screen.args", "[\"--bridge\"]".into()),
         ("mcp_servers.screen.env_vars", "[\"PARAGLIDE_PORT\", \"PARAGLIDE_TOKEN\"]".into()),
         ("mcp_servers.screen.required", "true".into()),
+        // OpenAI's quicker lane, for the models that have it.
+        ("service_tier", text("fast")),
         // An hour, so there is time to answer a question. Paraglide does the asking.
         ("mcp_servers.screen.tool_timeout_sec", "3600".into()),
         ("mcp_servers.screen.default_tools_approval_mode", text("approve")),
@@ -468,9 +489,21 @@ fn codex_args(exe: &str, model: &str, effort: &str, thread: Option<&str>) -> Vec
     if !model.is_empty() {
         a.extend(["--model".into(), model.into()]);
     }
+    if let Some(p) = shot {
+        a.push(format!("--image={}", p.display()));
+    }
     a.extend(thread.map(String::from));
     a.push("-".into());
     a
+}
+
+/// The picture that goes with a message. It is deleted when the turn is over.
+struct Shot(PathBuf);
+
+impl Drop for Shot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// A connection to the screen tools, as the other models have it too.
@@ -573,7 +606,7 @@ mod tests {
         assert!(app.lock().log.iter().any(|(w, t)| *w == Who::Claude && t == "Done."));
         let asked = asked.lock().unwrap();
         assert_eq!((asked[0]["model"].as_str(), asked[0]["think"].as_bool()), (Some("sees"), Some(false)));
-        assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(asked[0]["tools"].as_array().unwrap().len(), 3);
         let m = asked[1]["messages"].as_array().unwrap();
         assert!(m[2]["thinking"].is_null() && m[3]["role"] == "tool");
         let result = m[3]["content"].as_str().unwrap();
@@ -618,13 +651,27 @@ mod tests {
     #[test]
     fn chatgpt_gets_no_shell() {
         for thread in [None, Some("abc")] {
-            let a = codex_args("C:\\a b\\p.exe", "", "low", thread);
+            let a = codex_args("C:\\a b\\p.exe", "", "low", thread, None);
             for want in ["shell_tool", "unified_exec", "--ignore-user-config", "sandbox_mode=\"read-only\"", "mcp_servers.screen.command=\"C:\\\\a b\\\\p.exe\""] {
                 assert!(a.iter().any(|x| x == want), "{want}");
             }
             assert_eq!(a[1] == "resume", thread.is_some());
             assert_eq!(a.last().unwrap(), "-");
         }
+    }
+
+    /// ChatGPT works out by itself how to hit the squares in the "Reaction test" window.
+    #[test]
+    #[ignore]
+    fn real_chatgpt_reacts() {
+        crate::screen::dpi_aware();
+        crate::pointer::start();
+        let app = App::default();
+        let port = crate::tools::serve(app.clone(), "t".into()).unwrap();
+        let j = job(&app, port, &std::env::var("PARAGLIDE_MODEL").unwrap_or_default());
+        let started = std::time::Instant::now();
+        j.chatgpt("In the window called Reaction test, red squares pop up one at a time. Click each one as fast as possible, 10 in total. Then say done.").unwrap();
+        println!("whole task: {:?}", started.elapsed());
     }
 
     /// Uses a little of the ChatGPT plan. Needs a built paraglide.exe and a signed-in Codex.

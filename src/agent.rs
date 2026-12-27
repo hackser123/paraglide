@@ -30,8 +30,9 @@ pub const TALKING: &str = "Talking through Paraglide:
 
 /// Also sent to the Claude app, which has its own prompt.
 pub const RULES: &str = "How to work:
-- Call look first. Then use act, which returns a new screenshot, so you rarely need look again.
-- Be quick. Group steps whose result you can predict, such as clicking a box and typing in it. Prefer keyboard shortcuts and open_url.
+- If the message came with a screenshot, start from that. Otherwise call look first. Then use act, which returns a new screenshot, so you rarely need look again.
+- Be quick. Do not announce what you are about to do. Group steps whose result you can predict, such as clicking a box and typing in it. Prefer keyboard shortcuts and open_url.
+- You need seconds per step, so you are too slow for anything that moves or is timed. Use react for that: tell it what to watch for and what to do, and the app itself reacts within about a quarter of a second. Use it for games, timing, moving targets, and for waiting until something loads or finishes.
 - Click the centre of things. If a step did not do what you expected, look closely before trying again.
 - To start an app: press win, type its name, wait 800 ms, press enter.
 - Reply in one or two short, plain sentences. Say what you did, or ask one question. Spoken messages may contain wrongly heard words, so ask if a request seems odd.
@@ -183,7 +184,7 @@ impl Agent {
         c.args(["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
             // No file, shell or web tools: only the two screen tools, which carry the risk check.
             .args(["--restricted", "--strict-mcp-config", "--tools", "", "--disable-slash-commands"])
-            .args(["--allowedTools", "mcp__screen__look,mcp__screen__act", "--permission-prompts", "none"])
+            .args(["--allowedTools", "mcp__screen__look,mcp__screen__act,mcp__screen__react", "--permission-prompts", "none"])
             .args(["--model", &self.models[0], "--effort", self.effort, "--system-prompt", &format!("{PROMPT}{RULES}")])
             .args(["--mcp-config", &config.to_string()])
             .env("ENABLE_TOOL_SEARCH", "false")

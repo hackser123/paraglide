@@ -1,5 +1,6 @@
 //! Seeing the screen, and moving the mouse and keyboard.
 
+use crate::react::Picture;
 use crate::risk::{Control, Kind};
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::c_void;
@@ -101,6 +102,11 @@ fn grab_as(r: RECT, to_w: i32, to_h: i32, smooth: bool) -> Result<Vec<u8>> {
     Ok(px)
 }
 
+/// A quick copy at the size Claude sees, for finding things in it.
+pub fn snap(r: RECT, w: i32, h: i32) -> Result<Picture> {
+    Ok(Picture { px: grab_as(r, w, h, false)?, width: w as usize })
+}
+
 /// A tiny copy of the screen, only for noticing changes.
 pub fn glance(r: RECT) -> Result<Vec<u8>> {
     grab_as(r, 160, 90, false)
@@ -114,12 +120,17 @@ pub fn alike(a: &[u8], b: &[u8]) -> bool {
 
 /// Copies a rectangle of the desktop as a JPEG. Our own panel is excluded by Windows.
 pub fn capture(r: RECT) -> Result<Vec<u8>> {
+    Ok(photo(r)?.0)
+}
+
+/// The same, together with the pixels it was made from.
+pub fn photo(r: RECT) -> Result<(Vec<u8>, Picture)> {
     let v = View::new(r);
     let px = grab_as(r, v.shown_w, v.shown_h, true)?;
     let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     let mut out = vec![];
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode(&rgb, v.shown_w as u32, v.shown_h as u32, image::ExtendedColorType::Rgb8)?;
-    Ok(out)
+    Ok((out, Picture { px, width: v.shown_w as usize }))
 }
 
 fn pid_of(w: HWND) -> u32 {
@@ -354,12 +365,14 @@ pub fn click(p: POINT, button: &str, count: u32) -> Result<()> {
         b => bail!("unknown mouse button {b}"),
     };
     move_to(p)?;
-    for _ in 0..count.clamp(1, 3) {
+    for i in 0..count.clamp(1, 3) {
+        if i > 0 {
+            sleep(Duration::from_millis(40));
+        }
         // Games check the button once per frame, so hold it for a few.
         send(&[mouse(down, 0)])?;
         sleep(Duration::from_millis(45));
         send(&[mouse(up, 0)])?;
-        sleep(Duration::from_millis(40));
     }
     Ok(())
 }
