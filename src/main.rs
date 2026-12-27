@@ -73,7 +73,8 @@ fn main() -> anyhow::Result<()> {
             .with_transparent(true)
             .with_has_shadow(false)
             .with_resizable(false)
-            .with_always_on_top(),
+            .with_always_on_top()
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native(
