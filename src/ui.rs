@@ -20,6 +20,8 @@ const INK: Color32 = Color32::from_rgb(38, 36, 34);
 const SOFT: Color32 = Color32::from_gray(195);
 const WIDE: f32 = 290.0;
 const NARROW: f32 = 130.0;
+/// Room for the slider and the row below it, while the text box is closed.
+const ROOMY: f32 = 214.0;
 
 /// Effort levels: what Claude calls them, and what the slider shows.
 const EFFORT: [(&str, &str); 5] = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max")];
@@ -111,6 +113,8 @@ pub struct Panel {
     quitting: bool,
     focus: bool,
     dragging: bool,
+    /// The mouse is on the icon, so the window makes room for the slider before it is needed.
+    near: bool,
     /// The icon is held down and shows as the effort slider.
     sliding: bool,
     /// The pointer has moved since then, so it decides the level.
@@ -223,6 +227,7 @@ impl Panel {
             focus: true,
             dragging: false,
             spot: 1,
+            near: false,
             size: vec2(NARROW, 90.0),
             needs: (Vec2::ZERO, 0.0),
             slide: Vec2::ZERO,
@@ -425,10 +430,12 @@ impl Panel {
     }
 
     fn corner(&self, m: egui::Rect, spot: usize) -> Pos2 {
+        // The icon keeps its place when the window makes room for the slider.
+        let spare = (ROOMY - self.size.x).max(0.0) / 2.0;
         let x = match spot {
-            0 => m.left() + 12.0,
+            0 => m.left() + 12.0 + spare,
             1 => m.center().x - self.size.x / 2.0,
-            _ => m.right() - self.size.x - 12.0,
+            _ => m.right() - self.size.x - 12.0 - spare,
         };
         pos2(x.round(), m.top() + 10.0)
     }
@@ -534,6 +541,8 @@ impl Panel {
         let r = ui.interact(egui::Rect::from_center_size(row.center(), vec2(50.0, 50.0)), ui.scope_id().with("blob"), Sense::click_and_drag());
         let (center, t) = (row.center(), ui.input(|i| i.time) as f32);
 
+        self.near = r.hovered() || r.is_pointer_button_down_on();
+
         // Hold still for a moment to start sliding.
         let (down, pressed_at, from, at) = ui.input(|i| {
             let p = &i.pointer;
@@ -554,13 +563,16 @@ impl Panel {
         }
         let demo = cfg!(debug_assertions) && std::env::var("PARAGLIDE_SHOW").is_ok_and(|v| v == "effort");
         if demo {
+            // As it usually is: with the text box closed and nothing else to make the window wide.
+            self.open = false;
+            self.app.lock().need_login = false;
             self.sliding = t % 3.0 > 1.5;
             self.set.effort = Some(if t % 3.0 > 2.2 { 3 } else { 1 });
             self.agent.brain = Brain::ALL[(t / 3.0) as usize % 3];
             self.agent.quick = (t / 3.0) as usize % 2 == 1;
         }
 
-        // The slider fits in the window as it is, so nothing jumps.
+        // The window already made room for the slider, so nothing jumps.
         let track = (row.width() - 40.0).min(170.0);
         let left = center.x - track / 2.0;
         let stop = |level: usize| left + track * level as f32 / (EFFORT.len() - 1) as f32;
@@ -1097,7 +1109,7 @@ impl eframe::App for Panel {
             self.page = Swap::default();
         }
         let wide = opened > 0.0 || bubble.is_some() || joining > 0.0;
-        let needs = if wide { WIDE } else { NARROW };
+        let needs = if wide { WIDE } else if self.near || self.sliding || self.morph > 0.0 { ROOMY } else { NARROW };
         // The contents stay in the middle until the window has shrunk.
         let width = needs.max(self.size.x);
 
@@ -1293,6 +1305,46 @@ mod tests {
         fn button(&mut self, x: f32, pressed: bool, then: f64) {
             let e = egui::Event::PointerButton { pos: pos2(x, 25.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             self.run(then, vec![e]);
+        }
+    }
+
+    /// The whole panel in a window that follows its size, with the text box closed.
+    #[test]
+    fn the_hold_menu_fits_while_closed() {
+        for spot in 0..3 {
+            let mut m = Mouse::new();
+            m.panel.spot = spot;
+            let mut frame = eframe::Frame::_new_kittest();
+            // On the screen, like a real mouse. Only its place in the window changes when the window moves.
+            let (mut mouse, mut down, mut was) = (pos2(-500.0, -500.0), false, false);
+            let mut icon = None;
+            for i in 0..150 {
+                let (at, size) = m.panel.placed.unwrap_or((Pos2::ZERO, vec2(NARROW, 90.0)));
+                let centre = at + vec2(size.x / 2.0, 25.0);
+                if i == 30 {
+                    assert_eq!(size.x, NARROW, "small until the mouse is there");
+                    icon = Some(centre);
+                    mouse = centre + vec2(4.0, 3.0);
+                }
+                if let Some(c) = icon {
+                    assert!((c - centre).abs().max_elem() <= 1.0, "spot {spot}: the icon moved from {c:?} to {centre:?}");
+                }
+                down = down || i == 45;
+                let p = mouse - at.to_vec2();
+                let mut events = vec![egui::Event::PointerMoved(p)];
+                if down && !was {
+                    events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                }
+                was = down;
+                m.now += 0.016;
+                let input = egui::RawInput { time: Some(m.now), events, screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+                let panel = &mut m.panel;
+                let mut out = m.ctx.run_ui(input, |ui| eframe::App::ui(panel, ui, &mut frame));
+                out.textures_delta.clear();
+            }
+            let (_, size) = m.panel.placed.unwrap();
+            assert!(m.panel.sliding && m.panel.morph == 1.0 && !m.panel.steering, "holding still picks nothing");
+            assert!(size.x >= GAP * 4.0 + 2.0 && size.x >= 170.0 + 34.0 && size.y >= 50.0 + 38.0 + 23.0, "cut off: {size:?}");
         }
     }
 
