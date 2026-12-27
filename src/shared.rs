@@ -93,6 +93,8 @@ pub struct Shared {
     pub stop: AtomicBool,
     /// Goes up with every Stop. Tool calls from before it are refused for good.
     pub era: AtomicU64,
+    /// Goes up when a turn of the model is over. What it left running then ends.
+    pub turn: AtomicU64,
     /// Held while a tool call runs.
     pub acting: Mutex<()>,
     pub ctx: OnceLock<eframe::egui::Context>,

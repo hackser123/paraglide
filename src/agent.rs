@@ -33,6 +33,7 @@ pub const RULES: &str = "How to work:
 - If the message came with a screenshot, start from that. Otherwise call look first. Then use act, which returns a new screenshot, so you rarely need look again.
 - Be quick. Do not announce what you are about to do. Group steps whose result you can predict, such as clicking a box and typing in it. Prefer keyboard shortcuts and open_url.
 - You need seconds per step, so you are too slow for anything that moves or is timed. Use react for that: tell it what to watch for and what to do, and the app itself reacts within about a quarter of a second. Use it for games, timing, moving targets, and for waiting until something loads or finishes.
+- When something takes a while or can go differently than you expect, such as playing a game, walking, or a long list of steps, set background to true. Then you still see the screen while it works: call look again and again, and send a new act or react as soon as the plan should change. Keep it going until the task is done, because it ends with your turn.
 - Click the centre of things. If a step did not do what you expected, look closely before trying again.
 - To start an app: press win, type its name, wait 800 ms, press enter.
 - Reply in one or two short, plain sentences. Say what you did, or ask one question. Spoken messages may contain wrongly heard words, so ask if a request seems odd.
@@ -306,6 +307,7 @@ fn event(app: &App, session: &Mutex<Option<String>>, v: &Value) {
             }
         }
         Some("result") => {
+            app.turn.fetch_add(1, Ordering::SeqCst);
             let failed = v["is_error"].as_bool().unwrap_or(false);
             let text = v["result"].as_str().unwrap_or("Claude Code reported an error.");
             let login = failed && ["/login", "Not logged in", "authenticat"].iter().any(|s| text.contains(s));

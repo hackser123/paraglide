@@ -23,6 +23,63 @@ struct Hands {
     monitor: usize,
     /// The latest full screenshot, to look up colours in.
     seen: Option<Picture>,
+    /// What runs in the background, while the model looks on.
+    job: Option<Job>,
+    /// Set for the background itself: how it is told to end, and the turn it belongs to.
+    leash: Option<(Arc<AtomicBool>, u64)>,
+}
+
+impl Hands {
+    fn over(&self, app: &App) -> bool {
+        app.stopped() || self.leash.as_ref().is_some_and(|(end, turn)| end.load(Ordering::SeqCst) || *turn != app.turn.load(Ordering::SeqCst))
+    }
+}
+
+/// Steps or rules that run while the model looks at the screen and thinks.
+struct Job {
+    end: Arc<AtomicBool>,
+    /// What happened and was not told yet.
+    news: Arc<Mutex<Vec<String>>>,
+    thread: std::thread::JoinHandle<()>,
+    owner: usize,
+}
+
+/// Ends what runs in the background and waits until it has let go. Returns what it still had to say.
+fn end_job(app: &App, h: &mut Hands) -> Vec<String> {
+    let Some(j) = h.job.take() else { return vec![] };
+    j.end.store(true, Ordering::SeqCst);
+    while !j.thread.is_finished() {
+        // It may be waiting for an answer, which nobody needs any more.
+        app.lock().pending = None;
+        sleep(Duration::from_millis(5));
+    }
+    let _ = j.thread.join();
+    std::mem::take(&mut *j.news.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Runs `work` in the background and returns at once, with a screenshot.
+fn background(app: &App, h: &mut Hands, conn: &Conn, work: impl FnOnce(&App, &mut Hands, &mut dyn FnMut(String)) -> Result<String> + Send + 'static) -> Result<Vec<Value>> {
+    let (end, news) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(vec![])));
+    let mut own = Hands { view: h.view, monitor: h.monitor, leash: Some((end.clone(), app.turn.load(Ordering::SeqCst))), ..Default::default() };
+    let (a, n, from_app) = (app.clone(), news.clone(), conn.from_app);
+    let thread = std::thread::spawn(move || {
+        screen::com();
+        // Held to the end, so that nothing else acts, and a Stop is not lifted before this has seen it.
+        let _acting = a.acting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut say = |t: String| {
+            if from_app {
+                a.lock().app_used = Some(Instant::now());
+            }
+            n.lock().unwrap_or_else(|e| e.into_inner()).push(t);
+        };
+        let last = work(&a, &mut own, &mut say).unwrap_or_else(|e| format!("Ended: {e:#}"));
+        say(last);
+        a.status("Thinking");
+    });
+    h.job = Some(Job { end, news, thread, owner: conn as *const Conn as usize });
+    let mut out = vec![text("Started. It goes on in the background. Call look to watch it. A new act or react replaces it at once.")];
+    out.extend(look(h, &json!({}))?);
+    Ok(out)
 }
 
 /// Starts the tool server on this computer only. Returns its port.
@@ -91,6 +148,12 @@ fn connection(s: TcpStream, app: App, token: &str, hands: Arc<Mutex<Hands>>) -> 
     // Whoever asked is gone, so nothing they started may go on.
     if !conn.running.lock().unwrap().is_empty() && app.era.load(Ordering::SeqCst) == conn.era.load(Ordering::SeqCst) {
         abandon(&app, &conn);
+    }
+    {
+        let mut h = hands.lock().unwrap_or_else(|e| e.into_inner());
+        if h.job.as_ref().is_some_and(|j| j.owner == Arc::as_ptr(&conn) as usize) {
+            end_job(&app, &mut h);
+        }
     }
     Ok(())
 }
@@ -194,17 +257,33 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
         return if msg["method"] == "tools/list" && !conn.from_app { Some(json!({"tools": tool_list()})) } else { basics(msg) };
     }
     if msg["params"]["name"] == "talk" && conn.from_app {
+        // Nobody watches it any more, so it ends too.
+        if let Ok(mut h) = hands.try_lock() && h.job.as_ref().is_some_and(|j| j.owner == conn as *const Conn as usize) {
+            end_job(app, &mut h);
+        }
         return Some(json!({"content": [text(talk(app, conn, msg, TALK_WAIT))]}));
     }
     screen::com();
     // One action at a time, even if Claude asks for several at once.
     let mut h = hands.lock().unwrap_or_else(|e| e.into_inner());
-    let _acting = app.acting.lock().unwrap_or_else(|e| e.into_inner());
     let args = &msg["params"]["arguments"];
-    let result = admit(app, conn).and_then(|_| match msg["params"]["name"].as_str() {
-        Some("look") => look(&mut h, args),
-        Some("act") => act(app, &mut h, args),
-        Some("react") => react(app, &mut h, args),
+    let name = msg["params"]["name"].as_str();
+    let mut news = vec![];
+    if name != Some("look") || args["stop"] == true || app.stopped() {
+        news = end_job(app, &mut h);
+    }
+    // Looking is fine while something runs in the background.
+    let _acting = (h.job.is_none()).then(|| app.acting.lock().unwrap_or_else(|e| e.into_inner()));
+    let result = admit(app, conn);
+    // The background needs this to act.
+    let _acting = _acting.filter(|_| args["background"] != true);
+    let result = result.and_then(|_| match name {
+        Some("look") => {
+            news.extend(wait_for_job(app, &mut h, args));
+            look(&mut h, args)
+        }
+        Some("act") => act(app, &mut h, conn, args),
+        Some("react") => react(app, &mut h, conn, args),
         _ => Err(anyhow!("unknown tool")),
     });
     let mut added = if conn.from_app { vec![] } else { std::mem::take(&mut app.lock().extra) };
@@ -220,6 +299,9 @@ fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<
         Ok(content) => json!({"content": content}),
         Err(e) => failure(format!("{e:#}")),
     };
+    if !news.is_empty() && let Some(c) = out["content"].as_array_mut() {
+        c.insert(0, text(format!("In the background:\n{}", news.join("\n"))));
+    }
     // Something the user added while Claude was working.
     if !added.is_empty() && let Some(c) = out["content"].as_array_mut() {
         c.push(text(format!("The user added in Paraglide:\n{}", added.join("\n"))));
@@ -328,6 +410,7 @@ fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
 }
 
 fn tool_list() -> Value {
+    let background = json!({"type": "boolean", "description": "true: return at once and go on while you watch with look. A new act or react replaces it at once, so you can change course halfway. It ends when you finish your turn"});
     let step = json!({"type": "object", "required": ["do", "risky"], "properties": {
                     "do": {"type": "string", "description": "move hovers, for menus that open on hover", "enum": ["click", "move", "drag", "scroll", "type", "key", "open_url", "wait"]},
                     "x": {"type": "number"}, "y": {"type": "number"},
@@ -350,13 +433,15 @@ fn tool_list() -> Value {
             "description": "Take a screenshot. Coordinates for `act` are pixels in the latest full screenshot. Pass `region` to zoom in on small text; act coordinates still refer to the full screenshot.",
             "inputSchema": {"type": "object", "properties": {
                 "monitor": {"type": "integer", "description": "0 is the main monitor"},
+                "ms": {"type": "integer", "description": "while something runs in the background: look again after this long, up to 5000, or as soon as it ends"},
+                "stop": {"type": "boolean", "description": "true ends what runs in the background"},
                 "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "left, top, right, bottom in the full screenshot"}
             }}
         },
         {
             "name": "act",
             "description": "Do one or more steps in order, then return a new screenshot. Group steps whose outcome you can predict. Steps stop at the first failure. Risky steps pause until the user answers.",
-            "inputSchema": {"type": "object", "required": ["steps"], "properties": {"steps": {
+            "inputSchema": {"type": "object", "required": ["steps"], "properties": {"background": background, "steps": {
                 "type": "array", "minItems": 1, "maxItems": 20,
                 "items": step
             }}}
@@ -375,6 +460,7 @@ fn tool_list() -> Value {
                     "times": {"type": "integer", "description": "how often it may fire, up to 200. Default 1"},
                     "pause": {"type": "integer", "description": "ms to wait before it may fire again. Default 150"}
                 }}},
+                "background": background,
                 "until": {"type": "string", "enum": ["all", "any"], "description": "any: end as soon as one rule is used up"},
                 "ms": {"type": "integer", "description": "how long to watch, up to 60000. Default 10000"}
             }}
@@ -425,26 +511,53 @@ fn look(h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
     ])
 }
 
-fn act(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
-    let steps = args["steps"].as_array().context("steps is missing")?;
-    ensure!(!steps.is_empty() && steps.len() <= 20, "give 1 to 20 steps");
-    let before = settled_view(h);
-    let mut done = vec![];
-    let mut failed = false;
+/// What the background did since the last time. With `ms` it is given that long first, unless it ends sooner.
+fn wait_for_job(app: &App, h: &mut Hands, args: &Value) -> Vec<String> {
+    let Some(j) = &h.job else { return vec![] };
+    let time = Duration::from_millis(args["ms"].as_u64().unwrap_or(0).min(5000));
+    let start = Instant::now();
+    while start.elapsed() < time && !j.thread.is_finished() && !app.stopped() {
+        sleep(Duration::from_millis(20));
+    }
+    if j.thread.is_finished() {
+        return end_job(app, h);
+    }
+    let mut news = std::mem::take(&mut *j.news.lock().unwrap_or_else(|e| e.into_inner()));
+    news.push("It is still going on.".into());
+    news
+}
+
+/// Does the steps and says what came of each. False if one failed.
+fn perform(app: &App, h: &mut Hands, steps: &[Value], say: &mut dyn FnMut(String)) -> bool {
     for (i, s) in steps.iter().enumerate() {
         if i > 0 && steps[i - 1]["do"] != "wait" {
             sleep(Duration::from_millis(80));
         }
         match step(app, h, s) {
-            Ok(m) => done.push(format!("{}. {m}", i + 1)),
+            Ok(m) => say(format!("{}. {m}", i + 1)),
             Err(e) => {
-                app.log(Who::Note, format!("Not done: {e:#}"));
-                done.push(format!("{}. NOT DONE: {e:#}. Later steps were skipped.", i + 1));
-                failed = true;
-                break;
+                // Being replaced by a new plan is nothing to report to the user.
+                if app.stopped() || !h.over(app) {
+                    app.log(Who::Note, format!("Not done: {e:#}"));
+                }
+                say(format!("{}. NOT DONE: {e:#}. Later steps were skipped.", i + 1));
+                return false;
             }
         }
     }
+    true
+}
+
+fn act(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Value>> {
+    let steps = args["steps"].as_array().context("steps is missing")?;
+    ensure!(!steps.is_empty() && steps.len() <= 20, "give 1 to 20 steps");
+    if args["background"] == true {
+        let steps = steps.clone();
+        return background(app, h, conn, move |app, h, say| Ok(if perform(app, h, &steps, say) { "All steps are done." } else { "It ended early." }.into()));
+    }
+    let before = settled_view(h);
+    let mut done = vec![];
+    let failed = !perform(app, h, steps, &mut |t| done.push(t));
     if app.stopped() {
         bail!("{}\nThe user pressed Stop.", done.join("\n"));
     }
@@ -462,14 +575,14 @@ fn act(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
 }
 
 /// One thing to watch for, and what to do then.
-struct Rule<'a> {
+struct Rule {
     /// None: any change.
     colour: Option<[u8; 3]>,
     gone: bool,
     tolerance: u8,
     /// In the screenshot: left, top, width and height.
     part: [i32; 4],
-    steps: &'a [Value],
+    steps: Vec<Value>,
     pause: Duration,
     limit: u64,
     fired: u64,
@@ -477,7 +590,7 @@ struct Rule<'a> {
     before: Option<Picture>,
 }
 
-fn rule<'a>(h: &Hands, v: View, r: &'a Value) -> Result<Rule<'a>> {
+fn rule(h: &Hands, v: View, r: &Value) -> Result<Rule> {
     let n: Vec<f64> = r["region"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_else(|| vec![0.0, 0.0, v.shown_w as f64, v.shown_h as f64]);
     ensure!(n.len() == 4, "region needs four numbers");
     let (l, t) = (n[0].clamp(0.0, v.shown_w as f64) as i32, n[1].clamp(0.0, v.shown_h as f64) as i32);
@@ -495,24 +608,33 @@ fn rule<'a>(h: &Hands, v: View, r: &'a Value) -> Result<Rule<'a>> {
     let when = r["when"].as_str().unwrap_or("");
     ensure!(["appears", "gone", "changes"].contains(&when), "when must be appears, gone or changes");
     ensure!(when == "changes" || colour.is_some(), "give like or colour");
-    let steps = r["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let steps = r["steps"].as_array().cloned().unwrap_or_default();
+    let tolerance = r["tolerance"].as_u64().unwrap_or(30).min(120) as u8;
+    // A large area that is mostly this colour already: that is what lies behind the target.
+    let area = (w * hi) as usize;
+    if let (Some(c), Some(s), "appears") = (colour, &h.seen, when)
+        && area * 25 > (v.shown_w * v.shown_h) as usize
+    {
+        let share = s.share(c, tolerance, [l as usize, t as usize, w as usize, hi as usize]);
+        ensure!(share < 0.4, "nothing was started: #{:02x}{:02x}{:02x} fills {:.0}% of that region, so it is the background and not the target. Point like at the middle of the target, or give its colour", c[0], c[1], c[2], share * 100.0);
+    }
     ensure!(steps.len() <= 5, "give at most 5 steps per rule");
     Ok(Rule {
         colour: colour.filter(|_| when != "changes"),
         gone: when == "gone",
-        tolerance: r["tolerance"].as_u64().unwrap_or(30).min(120) as u8,
+        tolerance,
         part: [l, t, w, hi],
-        steps,
         pause: Duration::from_millis(r["pause"].as_u64().unwrap_or(150)),
         // Without steps it only waits for something, so once is enough.
         limit: if steps.is_empty() { 1 } else { r["times"].as_u64().unwrap_or(1).clamp(1, 200) },
+        steps,
         fired: 0,
         last: None,
         before: None,
     })
 }
 
-impl Rule<'_> {
+impl Rule {
     /// Some if it is time to act: where the thing was found, in the screenshot.
     fn check(&mut self, v: View) -> Result<Option<(f64, f64)>> {
         let [l, t, w, h] = self.part;
@@ -543,34 +665,50 @@ impl Rule<'_> {
 
 /// Watches the screen and acts by itself, because asking the model takes seconds.
 /// Every step still passes the same checks as in `act`.
-fn react(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
+fn react(app: &App, h: &mut Hands, conn: &Conn, args: &Value) -> Result<Vec<Value>> {
+    let v = h.view.context("call look first")?;
+    let list = args["rules"].as_array().context("rules is missing")?;
+    ensure!((1..=8).contains(&list.len()), "give 1 to 8 rules");
+    let rules = list.iter().map(|r| rule(h, v, r)).collect::<Result<Vec<_>>>()?;
+    let time = Duration::from_millis(args["ms"].as_u64().unwrap_or(10_000).clamp(100, 60_000));
+    let any = args["until"] == "any";
+    if args["background"] == true {
+        return background(app, h, conn, move |app, h, say| watch(app, h, v, rules, time, any, say));
+    }
+    let mut said = vec![];
+    let end = watch(app, h, v, rules, time, any, &mut |t| said.push(t));
+    if app.stopped() {
+        bail!("{}\nThe user pressed Stop.", said.join("\n"));
+    }
+    let mut out = vec![text(format!("{}\n{}", end?, said.join("\n")))];
+    out.extend(look(h, &json!({}))?);
+    Ok(out)
+}
+
+fn watch(app: &App, h: &mut Hands, v: View, mut rules: Vec<Rule>, time: Duration, any: bool, say: &mut dyn FnMut(String)) -> Result<String> {
     struct Slow;
     impl Drop for Slow {
         fn drop(&mut self) {
             pointer::QUICK.store(false, Ordering::Relaxed);
         }
     }
-    let v = h.view.context("call look first")?;
-    let list = args["rules"].as_array().context("rules is missing")?;
-    ensure!((1..=8).contains(&list.len()), "give 1 to 8 rules");
-    let mut rules = list.iter().map(|r| rule(h, v, r)).collect::<Result<Vec<_>>>()?;
-    let time = Duration::from_millis(args["ms"].as_u64().unwrap_or(10_000).clamp(100, 60_000));
     screen::hide_from_capture();
     refocus(app);
     app.status("Watching");
     let (start, front) = (Instant::now(), screen::foreground());
-    let mut said: Vec<String> = vec![];
+    let mut told = 0;
     pointer::QUICK.store(true, Ordering::Relaxed);
     let _slow = Slow;
     let end = 'watch: loop {
         for i in 0..rules.len() {
-            if app.stopped() {
-                bail!("{}\nThe user pressed Stop.", said.join("\n"));
+            if h.over(app) {
+                break 'watch "Stopped.".to_string();
             }
             if start.elapsed() >= time {
-                break 'watch "The time is up.".to_string();
+                break 'watch "The time is up.".into();
             }
-            {
+            // In the background, the model hears it with its next look and decides.
+            if h.leash.is_none() {
                 let s = app.lock();
                 if !s.extra.is_empty() || !s.inbox.is_empty() {
                     break 'watch "Stopped, because the user said something.".into();
@@ -590,35 +728,30 @@ fn react(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
             let Some((x, y)) = r.check(v)? else { continue };
             r.fired += 1;
             let seen = start.elapsed();
-            for s in r.steps {
-                let mut s = s.clone();
+            for mut s in r.steps.clone() {
                 // Without a place, a step goes where the thing was found.
                 if ["click", "move", "scroll"].iter().any(|d| s["do"] == *d) && s["x"].is_null() && s["y"].is_null() {
                     (s["x"], s["y"]) = (json!(x), json!(y));
                 }
                 if let Err(e) = step(app, h, &s) {
-                    said.push(format!("Rule {}: NOT DONE: {e:#}", i + 1));
+                    say(format!("Rule {}: NOT DONE: {e:#}", i + 1));
                     break 'watch "Stopped, because a step failed.".into();
                 }
             }
             app.status("Watching");
             r.last = Some(Instant::now());
-            if said.len() < 40 {
-                said.push(format!("{:.2} s: rule {} at ({x:.0}, {y:.0}), done in {:.2} s", seen.as_secs_f64(), i + 1, (start.elapsed() - seen).as_secs_f64()));
+            told += 1;
+            if told <= 60 {
+                say(format!("{:.2} s: rule {} at ({x:.0}, {y:.0}), done in {:.2} s", seen.as_secs_f64(), i + 1, (start.elapsed() - seen).as_secs_f64()));
             }
         }
-        if rules.iter().any(|r| r.fired >= r.limit && (r.steps.is_empty() || args["until"] == "any")) || rules.iter().all(|r| r.fired >= r.limit) {
+        if rules.iter().any(|r| r.fired >= r.limit && (r.steps.is_empty() || any)) || rules.iter().all(|r| r.fired >= r.limit) {
             break "Finished.".into();
         }
         sleep(Duration::from_millis(5));
     };
-    if app.stopped() {
-        bail!("{}\nThe user pressed Stop.", said.join("\n"));
-    }
     let counts = rules.iter().enumerate().map(|(i, r)| format!("rule {} fired {} of {}", i + 1, r.fired, r.limit)).collect::<Vec<_>>().join(", ");
-    let mut out = vec![text(format!("{end} {counts}.\n{}", said.join("\n")))];
-    out.extend(look(h, &json!({}))?);
-    Ok(out)
+    Ok(format!("{end} {counts}."))
 }
 
 fn settled_view(h: &Hands) -> Option<Vec<u8>> {
@@ -701,10 +834,10 @@ fn clear_of_panel(app: &App, p: POINT) -> Result<()> {
 }
 
 /// Sends Claude's pointer to `p`, then does `f` with the real mouse and gives it back.
-fn hands_on(app: &App, p: POINT, f: impl FnOnce() -> Result<()>) -> Result<()> {
+fn hands_on(app: &App, h: &Hands, p: POINT, f: impl FnOnce() -> Result<()>) -> Result<()> {
     pointer::glide(p);
     pointer::borrow(
-        || app.stopped(),
+        || h.over(app),
         || {
             // The user may have clicked, or moved a window here, while we waited for the mouse.
             clear_of_panel(app, p)?;
@@ -729,8 +862,10 @@ fn same(a: &Control, b: &Control) -> bool {
 
 fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
     ensure!(!app.stopped(), "stopped by the user");
+    ensure!(!h.over(app), "replaced by a new plan");
     yield_to_user(app)?;
     app.status("Working");
+    let h = &*h;
     let get = |k: &str| s[k].as_str().unwrap_or("");
     let (risky, why) = (s["risky"].as_bool().unwrap_or(false), get("why"));
     let view = h.view;
@@ -760,7 +895,7 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
                 clear_of_panel(app, p)?;
                 ensure!(same(&screen::control_at(p), &c), "the screen changed while waiting, so the click was not made");
             }
-            hands_on(app, p, || {
+            hands_on(app, h, p, || {
                 ensure!(same(&screen::control_at(p), &c), "the screen changed just before the click, so it was not made");
                 pointer::pressed(|| screen::click(p, button, clicks))
             })?;
@@ -791,7 +926,7 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
                 let still = same(&screen::control_at(a), &from) && same(&screen::control_at(b), &to);
                 ensure!(still, "the screen changed while waiting, so nothing was dragged");
             }
-            hands_on(app, a, || screen::drag(a, b))?;
+            hands_on(app, h, a, || screen::drag(a, b))?;
             pointer::glide(b);
             what
         }
@@ -799,7 +934,7 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
             let p = point("x", "y")?;
             clear_of_panel(app, p)?;
             let n = s["amount"].as_i64().unwrap_or(3) as i32;
-            hands_on(app, p, || screen::scroll(p, n))?;
+            hands_on(app, h, p, || screen::scroll(p, n))?;
             format!("Scrolled {}", if n >= 0 { "down" } else { "up" })
         }
         kind @ ("type" | "key") => {
@@ -827,10 +962,10 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
             let start = screen::foreground();
             let r = if kind == "type" {
                 // Also stop if another window takes the focus halfway through.
-                screen::type_text(get("text"), || app.stopped() || screen::foreground() != start)
+                screen::type_text(get("text"), || h.over(app) || screen::foreground() != start)
                     .context("typing stopped partway: you pressed Stop or another window came to the front")
             } else if let Some(ms) = held {
-                screen::hold(get("keys"), Duration::from_millis(ms), || app.stopped() || screen::foreground() != start)
+                screen::hold(get("keys"), Duration::from_millis(ms), || h.over(app) || screen::foreground() != start)
             } else {
                 screen::key(get("keys"))
             };
@@ -848,8 +983,8 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
         }
         "wait" => {
             let end = Instant::now() + Duration::from_millis(s["ms"].as_u64().unwrap_or(1000).min(10_000));
-            while Instant::now() < end && !app.stopped() {
-                sleep(Duration::from_millis(50));
+            while Instant::now() < end && !h.over(app) {
+                sleep(Duration::from_millis(20));
             }
             return Ok("Waited".into());
         }
@@ -1114,6 +1249,44 @@ mod tests {
             let r = talk(&app, &conn, &msg, Duration::from_millis(1));
             assert_eq!(r.contains("Stop calling"), i == QUIET, "{i}: {r}");
         }
+    }
+
+    #[test]
+    fn a_new_plan_replaces_the_running_one() {
+        let app = App::default();
+        app.lock().busy = true;
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let mut c = connect(port, "k");
+        let wait = |ms: u32| json!({"do": "wait", "ms": ms, "risky": false});
+        let steps = |s: Value| json!({"background": true, "steps": s});
+        let start = Instant::now();
+        assert!(call(&mut c, "act", steps(json!([wait(1), wait(9000)]))).1.contains("Started"));
+        // It can look while that goes on, and hears what was done.
+        let t = call(&mut c, "look", json!({"ms": 100})).1;
+        assert!(t.contains("1. Waited") && t.contains("still going on"), "{t}");
+        // The new one starts at once.
+        assert!(!call(&mut c, "act", steps(json!([wait(20)]))).0);
+        let t = call(&mut c, "look", json!({"ms": 5000})).1;
+        assert!(t.contains("All steps are done"), "{t}");
+        assert!(!call(&mut c, "look", json!({})).1.contains("background"));
+        // The background is not a target.
+        let mut h = Hands { seen: Some(Picture { px: vec![255; 100 * 50 * 4], width: 100 }), ..Default::default() };
+        let v = View { left: 0, top: 0, width: 100, height: 50, shown_w: 100, shown_h: 50 };
+        let white = json!({"when": "appears", "like": [5, 5]});
+        assert!(rule(&h, v, &white).err().unwrap().to_string().contains("#ffffff fills 100%"));
+        h.seen.as_mut().unwrap().px[..4 * 100 * 40].fill(0);
+        assert!(rule(&h, v, &json!({"when": "appears", "colour": "#ffffff"})).is_ok());
+        // Ending it on purpose, with the turn, and with Stop.
+        call(&mut c, "act", steps(json!([wait(9000)])));
+        assert!(!call(&mut c, "look", json!({"stop": true})).1.contains("still going on"));
+        call(&mut c, "act", steps(json!([wait(9000), wait(9000)])));
+        app.turn.fetch_add(1, Ordering::SeqCst);
+        assert!(call(&mut c, "look", json!({"ms": 3000})).1.contains("ended early"));
+        call(&mut c, "act", steps(json!([wait(9000)])));
+        app.halt();
+        app.resume();
+        assert!(call(&mut c, "look", json!({})).0);
+        assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     }
 
     /// Hits red squares that pop up in a window called "Reaction test". It writes down how long each one was there.

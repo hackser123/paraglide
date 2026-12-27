@@ -43,6 +43,13 @@ impl Picture {
         best.iter().map(|i| (i % w, i / w)).min_by_key(|(x, y)| (x * n).abs_diff(sx).pow(2) + (y * n).abs_diff(sy).pow(2)).map(|(x, y)| (n, x, y))
     }
 
+    /// How much of a part (left, top, width, height) is close to `colour`, from 0 to 1.
+    pub fn share(&self, colour: [u8; 3], tolerance: u8, [l, t, w, h]: [usize; 4]) -> f32 {
+        let near = |x, y| self.colour(x, y).is_some_and(|c| (0..3).all(|i| c[i].abs_diff(colour[i]) <= tolerance));
+        let n = (t..t + h).flat_map(|y| (l..l + w).map(move |x| (x, y))).filter(|&(x, y)| near(x, y)).count();
+        n as f32 / (w * h).max(1) as f32
+    }
+
     /// True if more than one pixel in fifty looks different.
     pub fn changed(&self, other: &Picture) -> bool {
         let differ = self.px.chunks_exact(4).zip(other.px.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 24)).count();
