@@ -1758,6 +1758,19 @@ mod tests {
         assert!(app.lock().lookup.is_none());
     }
 
+    /// Puts the test window on the main monitor, with a window of the user's in front.
+    fn ready(win: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let m = screen::monitors()[0];
+        unsafe { SetWindowPos(win, None, m.left + 200, m.top + 150, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+        if screen::foreground() == win {
+            let other = quiet::windows().into_iter().map(|w| w.0).find(|w| *w != win).expect("no other window is open");
+            screen::may_activate();
+            screen::activate(other);
+        }
+        sleep(Duration::from_millis(300));
+    }
+
     /// Needs the test window. Works in it while it is below everything else.
     #[test]
     #[ignore = "needs the test window"]
@@ -1771,6 +1784,7 @@ mod tests {
         let mut c = connect(port, "t");
         app.lock().alongside = true;
         let win = unsafe { FindWindowW(None, w!("Freefall test")) }.expect("open the test window first");
+        ready(win);
         unsafe { SetWindowPos(win, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
         sleep(Duration::from_millis(300));
         let user = screen::foreground();
@@ -1826,6 +1840,7 @@ mod tests {
         let mut c = connect(port, "t");
         app.lock().alongside = true;
         let win = unsafe { FindWindowW(None, w!("Freefall test")) }.expect("open the test window first");
+        ready(win);
         let level = |l: HWND| unsafe { SetWindowPos(win, Some(l), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
         level(HWND_TOPMOST);
         sleep(Duration::from_millis(300));
