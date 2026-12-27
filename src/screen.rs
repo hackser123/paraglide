@@ -340,6 +340,8 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }
 }
 fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    // Games read the physical key, so say which one it is.
+    let scan = if vk != 0 && scan == 0 { unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 } } else { scan };
     let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, ..Default::default() };
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
 }
@@ -401,14 +403,31 @@ pub fn type_text(text: &str, stop: impl Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
-fn press(vks: &[u16]) -> Result<()> {
+fn downs_and_ups(vks: &[u16]) -> (Vec<INPUT>, Vec<INPUT>) {
     let flags = |vk: u16| {
         // Arrows, Home/End, Page keys, Insert/Delete and the Windows key are "extended" keys.
         if matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }
     };
-    let mut seq: Vec<INPUT> = vks.iter().map(|&v| keyboard(v, 0, flags(v))).collect();
-    seq.extend(vks.iter().rev().map(|&v| keyboard(v, 0, flags(v) | KEYEVENTF_KEYUP)));
+    let downs = vks.iter().map(|&v| keyboard(v, 0, flags(v))).collect();
+    let ups = vks.iter().rev().map(|&v| keyboard(v, 0, flags(v) | KEYEVENTF_KEYUP)).collect();
+    (downs, ups)
+}
+
+fn press(vks: &[u16]) -> Result<()> {
+    let (mut seq, ups) = downs_and_ups(vks);
+    seq.extend(ups);
     send(&seq)
+}
+
+/// Holds the keys down for `time`, or until `stop` says so. They are always let go again.
+pub fn hold(combo: &str, time: Duration, stop: impl Fn() -> bool) -> Result<()> {
+    let (downs, ups) = downs_and_ups(&parse_keys(combo)?);
+    let end = std::time::Instant::now() + time;
+    let pressed = send(&downs);
+    while pressed.is_ok() && std::time::Instant::now() < end && !stop() {
+        sleep(Duration::from_millis(10));
+    }
+    send(&ups).and(pressed)
 }
 
 pub fn parse_keys(combo: &str) -> Result<Vec<u16>> {

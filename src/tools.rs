@@ -322,9 +322,9 @@ fn tool_list() -> Value {
                     "target": {"type": "string", "description": "click and drag: what is at that point, for example 'Send button'"},
                     "amount": {"type": "integer", "description": "scroll: wheel notches, positive is down"},
                     "text": {"type": "string", "description": "type: the text. A newline presses Enter."},
-                    "keys": {"type": "string", "description": "key: for example 'ctrl+l', 'enter', 'win', 'pagedown'"},
+                    "keys": {"type": "string", "description": "key: for example 'ctrl+l', 'enter', 'win', 'pagedown'. With ms it is held down that long, for example 'w' to walk in a game"},
                     "url": {"type": "string", "description": "open_url: an http or https link for the default browser"},
-                    "ms": {"type": "integer", "description": "wait: up to 10000"},
+                    "ms": {"type": "integer", "description": "wait: up to 10000. key: how long to hold it"},
                     "risky": {"type": "boolean", "description": "true if this step sends, buys, deletes, installs, agrees to, or changes something that is hard to undo"},
                     "why": {"type": "string", "description": "when risky: what will happen, in plain words for the user"}
                 }}
@@ -589,10 +589,15 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
             refocus(app);
             ensure!(!screen::is_ours(screen::foreground()), "no other window has the focus. Click where the text should go");
             let c = screen::focused();
+            let held = s["ms"].as_u64().map(|ms| ms.min(10_000));
             let (what, verdict) = if kind == "type" {
                 let t = get("text");
                 let what = format!("Type \"{}\" {}", clip(t, 300), place(&c));
                 (what, risk::typing(&c, t, risky, why))
+            } else if let Some(ms) = held {
+                screen::parse_keys(get("keys"))?;
+                let what = format!("Hold {} for {:.1} s {}", get("keys"), ms as f64 / 1000.0, place(&c));
+                (what, risk::hold(&c, get("keys"), risky, why))
             } else {
                 screen::parse_keys(get("keys"))?;
                 (format!("Press {} {}", get("keys"), place(&c)), risk::key(&c, get("keys"), risky, why))
@@ -607,6 +612,8 @@ fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
                 // Also stop if another window takes the focus halfway through.
                 screen::type_text(get("text"), || app.stopped() || screen::foreground() != start)
                     .context("typing stopped partway: you pressed Stop or another window came to the front")
+            } else if let Some(ms) = held {
+                screen::hold(get("keys"), Duration::from_millis(ms), || app.stopped() || screen::foreground() != start)
             } else {
                 screen::key(get("keys"))
             };

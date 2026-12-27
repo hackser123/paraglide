@@ -169,6 +169,16 @@ pub fn key(c: &Control, combo: &str, claude_says_risky: bool, why: &str) -> Verd
     }
 }
 
+/// Holding keys is how you walk in a game. Only there, and only the keys for moving, looking and using things.
+pub fn hold(c: &Control, combo: &str, claude_says_risky: bool, why: &str) -> Verdict {
+    const MOVES: &[&str] = &["w", "a", "s", "d", "e", "space", "shift", "up", "down", "left", "right"];
+    let game = c.process == "robloxplayerbeta" && !matches!(c.kind, Kind::Edit | Kind::ComboBox);
+    if game && combo.to_lowercase().replace(' ', "").split('+').all(|k| MOVES.contains(&k)) {
+        return flagged(claude_says_risky, why).unwrap_or(Verdict::Go);
+    }
+    key(c, combo, claude_says_risky, why)
+}
+
 pub fn url(u: &str, claude_says_risky: bool, why: &str) -> Verdict {
     let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) else {
         return Verdict::Refuse("Only http and https links can be opened.".into());
@@ -260,6 +270,11 @@ mod tests {
             assert!(asks(key(&c("file.txt", Kind::ListItem, "explorer"), k, false, "")), "{k}");
         }
         assert_eq!(key(&c("", Kind::Other, "chrome"), "ctrl+t", false, ""), Verdict::Go);
+        let game = c("Roblox", Kind::Other, "robloxplayerbeta");
+        assert_eq!(hold(&game, "W+Space", false, ""), Verdict::Go);
+        assert!(asks(hold(&game, "w", true, "buys")));
+        assert!(asks(hold(&game, "w+enter", false, "")));
+        assert!(asks(hold(&c("file.txt", Kind::ListItem, "explorer"), "d", false, "")));
     }
 
     #[test]
