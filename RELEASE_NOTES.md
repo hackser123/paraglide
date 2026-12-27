@@ -1,5 +1,10 @@
 Get `Paraglide.exe` below, put it in a folder of its own and open it. If you have an older version, close it first and replace the file.
 
+**New in 0.3.4: push to talk**
+- Hold F8 in any app, speak, and let go to send. All you said while holding it becomes one message.
+- To change the key, open **...** and click the key next to **Push to talk**. Key combinations and the side buttons of a mouse work too.
+- The key keeps its usual job in the app you are in, so pick one you do not need there. Not yet tested inside games.
+
 **Fixed in 0.3.3**
 - The menu that opens when you hold the icon was cut off at both ends while the text box was closed. It now shows in full.
 
@@ -23,7 +28,7 @@ Get `Paraglide.exe` below, put it in a folder of its own and open it. If you hav
 **Good to know**
 - Coming up with a new plan still takes the model a second or more. Only what it is already watching for is that fast.
 - Restart the Claude and ChatGPT apps after updating, if you use Paraglide through them.
-- Windows may say the publisher is unknown, because the file is not signed. The first start can take up to half a minute while a virus scanner checks it.
+- Windows may say the publisher is unknown, because the file is not signed. The first start can take a minute or more while a virus scanner checks it.
 - Your antivirus may block the file at first, because it is new and not signed. Norton 360 blocked the 0.3.0 and 0.3.1 downloads with "Access is denied" while its lab analysed them. If that happens, wait for the result and try again. You can also build it yourself from the source code.
 - Fast reactions were tested with ChatGPT, not yet with Claude or Ollama. Please report problems.
 - Voice recognition needs a separate download. The README has the steps.
