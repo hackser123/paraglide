@@ -317,8 +317,17 @@ pub fn cursor() -> POINT {
 
 pub fn move_to(p: POINT) -> Result<()> {
     unsafe { SetCursorPos(p.x, p.y) }.context("could not move the mouse")?;
-    sleep(Duration::from_millis(25));
-    Ok(())
+    // Games such as Roblox only notice a mouse that really moves, so nudge it there and back.
+    let nudge = |dx: i32| {
+        let mi = MOUSEINPUT { dx, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() };
+        send(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }])
+    };
+    nudge(1)?;
+    sleep(Duration::from_millis(12));
+    nudge(-1)?;
+    sleep(Duration::from_millis(12));
+    // Mouse acceleration can round the nudge differently.
+    unsafe { SetCursorPos(p.x, p.y) }.context("could not move the mouse")
 }
 
 fn send(inputs: &[INPUT]) -> Result<()> {
@@ -344,7 +353,10 @@ pub fn click(p: POINT, button: &str, count: u32) -> Result<()> {
     };
     move_to(p)?;
     for _ in 0..count.clamp(1, 3) {
-        send(&[mouse(down, 0), mouse(up, 0)])?;
+        // Games check the button once per frame, so hold it for a few.
+        send(&[mouse(down, 0)])?;
+        sleep(Duration::from_millis(45));
+        send(&[mouse(up, 0)])?;
         sleep(Duration::from_millis(40));
     }
     Ok(())
