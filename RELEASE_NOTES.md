@@ -1,5 +1,10 @@
 Get `Paraglide.exe` below, put it in a folder of its own and open it. If you have an older version, close it first and replace the file.
 
+**New in 0.3.5**
+- **Work while I use the PC:** turn it on under **...** and the AI works in a window behind yours, without your mouse and keyboard. Games, dragging, holding keys and shortcuts do not work that way, and some apps may ignore it.
+- **Look things up without a browser:** Claude and ChatGPT use their own web search, and models in Ollama look in Wikipedia. A small card shows what is being looked up. In the Claude app, web search has to be on in that chat, and the app has to be restarted once after updating.
+- Not yet tested: opening apps and web pages behind your windows, searching with Claude, and searching with a real Ollama model.
+
 **New in 0.3.4: push to talk**
 - Hold F8 in any app, speak, and let go to send. All you said while holding it becomes one message.
 - To change the key, open **...** and click the key next to **Push to talk**. Key combinations and the side buttons of a mouse work too.
