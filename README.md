@@ -23,7 +23,7 @@ Pick one under **...** > **Talk to**.
 | Keep open | The Claude app | Only Paraglide |
 | Model | Picked in the Claude app | Picked in Paraglide |
 
-Both use your Claude plan's normal limits, never an API key. In Claude app mode, just type or talk. Paraglide writes your message in the chat that is open, sends it, and goes back to the app you were in. Open another chat and your next message goes there. It does not send if that chat has an unfinished message. Each chat asks once before it may use the computer. After a message, the chat listens for the next one, which uses a little of the plan, so it stops after about ten quiet minutes. Your next message wakes it.
+Both use your Claude plan's normal limits, never an API key. In Claude app mode, just type or talk. Paraglide writes your message in the chat that is open, sends it, and goes back to the app you were in. Open another chat and your next message goes there. It does not send if that chat has an unfinished message. Each chat asks once before it may use the computer, unless you turn that off. After a message, the chat listens for the next one, which uses a little of the plan, so it stops after about ten quiet minutes. Your next message wakes it.
 
 The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` in its `claude_desktop_config.json`. Restart the Claude app after changing it or updating Paraglide. If you move `Paraglide.exe`, change the path there. To undo it, remove the entry.
 
@@ -60,6 +60,8 @@ It waits for **Approve** or **Dismiss** (or say "approve" or "no"). It never goe
 It never types into password boxes. These checks are in the app, so Claude cannot skip them. They match English words, so a risky button with an unusual or non-English label can be missed unless Claude flags it. Turn on **Ask always** to approve every step.
 
 Untick **Stop if risky** under **...** to switch these questions off. Claude can then send, buy, install and delete without you pressing Approve. It still never types passwords, and a new chat still asks once before it may use the computer. Only you can change this setting.
+
+Turn on **Always let Claude use this PC** to skip the question each new chat asks first. Any Claude chat that uses Paraglide can then see your screen and use the mouse and keyboard. After you press Stop, it still asks.
 
 ## Voice
 

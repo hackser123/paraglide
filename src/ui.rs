@@ -132,6 +132,7 @@ impl Panel {
         {
             let mut s = app.lock();
             s.ask_everything = saved["ask_everything"].as_bool().unwrap_or(false);
+            s.always_welcome = saved["always_allow"].as_bool().unwrap_or(false);
             s.no_stops = !saved["stop_if_risky"].as_bool().unwrap_or(true);
             s.auto_send = saved["send_spoken"].as_bool().unwrap_or(true);
             s.via_app = saved["via_app"].as_bool().unwrap_or(true);
@@ -194,7 +195,7 @@ impl Panel {
         let s = self.app.lock();
         let v = json!({
             "text": self.set.text, "back": self.set.back, "speed": self.set.speed, "aloud": self.set.aloud,
-            "model": self.agent.model, "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "send_spoken": s.auto_send, "via_app": s.via_app,
+            "model": self.agent.model, "ask_everything": s.ask_everything, "stop_if_risky": !s.no_stops, "always_allow": s.always_welcome, "send_spoken": s.auto_send, "via_app": s.via_app,
             "speaker": *sound::SPEAKER.lock().unwrap(),
             "effort": self.set.effort.map(|e| EFFORT[e].0)
         });
@@ -641,6 +642,10 @@ impl Panel {
                 s.ask_everything &= stop;
             }
             motion::switch(ui, &mut s.ask_everything, "Ask always", stop).on_hover_text("Ask before every step, not only risky ones");
+        });
+        ui.horizontal(|ui| {
+            let mut s = self.app.lock();
+            motion::switch(ui, &mut s.always_welcome, "Always let Claude use this PC", true).on_hover_text("New chats can see your screen and use the mouse and keyboard without asking first. After Stop it still asks");
         });
         ui.horizontal(|ui| {
             if motion::button(ui, "New chat", false, false).clicked() {

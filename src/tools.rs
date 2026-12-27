@@ -124,6 +124,10 @@ fn admit(app: &App, conn: &Conn) -> Result<()> {
         return Ok(());
     }
     ensure!(!app.lock().busy, "Paraglide is busy with a task the user gave it directly. Try again when it is done.");
+    // After a Stop it still asks.
+    if app.lock().always_welcome && !app.stopped() && current() {
+        conn.welcome.store(true, Ordering::SeqCst);
+    }
     if !conn.welcome.load(Ordering::SeqCst) || app.stopped() || !current() {
         // `resume` waits for the running call, which is us, so clear the stop directly.
         app.stop.store(false, Ordering::SeqCst);
@@ -738,6 +742,23 @@ mod tests {
                 sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    fn the_user_can_let_every_chat_in() {
+        let app = App::default();
+        let new = || Conn { from_app: true, era: AtomicU64::new(app.era.load(Ordering::SeqCst)), welcome: AtomicBool::new(false), running: Mutex::default(), talks: Mutex::default(), quiet: AtomicU32::new(0) };
+        app.lock().always_welcome = true;
+        let conn = new();
+        admit(&app, &conn).unwrap();
+        // Stop still means stop: it has to ask again.
+        app.halt();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| admit(&app, &conn).is_err());
+            until("question", || app.lock().pending.is_some());
+            app.answer(false);
+            assert!(t.join().unwrap());
+        });
     }
 
     #[test]

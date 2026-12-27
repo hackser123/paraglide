@@ -53,6 +53,8 @@ pub struct State {
     pub gap: Option<Instant>,
     pub need_login: bool,
     pub ask_everything: bool,
+    /// The user lets every Claude chat use the computer without asking first. Only the panel can set this.
+    pub always_welcome: bool,
     /// The user switched off the stops for risky steps. Only the panel can set this.
     pub no_stops: bool,
     pub auto_send: bool,
