@@ -1,5 +1,8 @@
 Get `Paraglide.exe` below, put it in a folder of its own and open it. If you have an older version, close it first and replace the file.
 
+**Fixed in 0.3.3**
+- The menu that opens when you hold the icon was cut off at both ends while the text box was closed. It now shows in full.
+
 **New in 0.3.2: it thinks while it works**
 - While it holds a key, or does anything else that takes longer than 1.5 seconds, the model keeps looking at the screen and thinking. If something better comes up, it lets go and does that instead. Changing its mind takes a few seconds, and the extra screenshots use up more of your plan.
 
