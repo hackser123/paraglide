@@ -1,0 +1,4 @@
+/target
+*.exe
+# Has a folder that only exists on one computer.
+/.cargo

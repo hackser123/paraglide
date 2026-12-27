@@ -1,0 +1,525 @@
+//! Seeing the screen, and moving the mouse and keyboard.
+
+use crate::risk::{Control, Kind};
+use anyhow::{Context, Result, bail, ensure};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::thread::sleep;
+use std::time::Duration;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PWSTR};
+
+const MAX_WIDTH: i32 = 1280;
+
+/// The part of the desktop in the last screenshot, and the size Claude saw it at.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub shown_w: i32,
+    pub shown_h: i32,
+}
+
+impl View {
+    pub fn new(r: RECT) -> Self {
+        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        let shown_w = width.min(MAX_WIDTH);
+        View { left: r.left, top: r.top, width, height, shown_w, shown_h: (height * shown_w / width.max(1)).max(1) }
+    }
+    pub fn to_screen(self, x: f64, y: f64) -> Result<POINT> {
+        ensure!(
+            x >= 0.0 && y >= 0.0 && x < self.shown_w as f64 && y < self.shown_h as f64,
+            "({x}, {y}) is outside the {}x{} screenshot",
+            self.shown_w,
+            self.shown_h
+        );
+        Ok(POINT {
+            x: self.left + ((x + 0.5) * self.width as f64 / self.shown_w as f64) as i32,
+            y: self.top + ((y + 0.5) * self.height as f64 / self.shown_h as f64) as i32,
+        })
+    }
+}
+
+pub fn monitors() -> Vec<RECT> {
+    unsafe extern "system" fn add(_: HMONITOR, _: HDC, r: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe { (*(out.0 as *mut Vec<RECT>)).push(*r) };
+        true.into()
+    }
+    let mut v: Vec<RECT> = vec![];
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+    }
+    // The main monitor starts at 0,0.
+    v.sort_by_key(|r| ((r.left, r.top) != (0, 0), r.left, r.top));
+    v
+}
+
+/// Copies a rectangle of the desktop, as blue, green, red and an unused byte per pixel.
+pub fn grab(r: RECT) -> Result<Vec<u8>> {
+    grab_as(r, r.right - r.left, r.bottom - r.top, true)
+}
+
+/// The same, scaled to `to_w` by `to_h`. Windows does the scaling, which is much faster than doing it here.
+fn grab_as(r: RECT, to_w: i32, to_h: i32, smooth: bool) -> Result<Vec<u8>> {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    ensure!(w > 0 && h > 0 && to_w > 0 && to_h > 0, "empty area");
+    let mut px = vec![0u8; (to_w * to_h * 4) as usize];
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, to_w, to_h);
+        let old = SelectObject(mem, bmp.into());
+        let copied = if (to_w, to_h) == (w, h) {
+            BitBlt(mem, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY)
+        } else {
+            SetStretchBltMode(mem, if smooth { HALFTONE } else { COLORONCOLOR });
+            let _ = SetBrushOrgEx(mem, 0, 0, None);
+            StretchBlt(mem, 0, 0, to_w, to_h, Some(screen), r.left, r.top, w, h, SRCCOPY).ok()
+        };
+        SelectObject(mem, old);
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = to_w;
+        info.bmiHeader.biHeight = -to_h; // top row first
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let rows = GetDIBits(mem, bmp, 0, to_h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        copied.context("could not copy the screen")?;
+        ensure!(rows == to_h, "could not read the screen");
+    }
+    Ok(px)
+}
+
+/// A tiny copy of the screen, only for noticing changes.
+pub fn glance(r: RECT) -> Result<Vec<u8>> {
+    grab_as(r, 160, 90, false)
+}
+
+/// True if two glances show the same screen, ignoring small things such as a clock or a blinking cursor.
+pub fn alike(a: &[u8], b: &[u8]) -> bool {
+    let differ = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 24)).count();
+    a.len() == b.len() && differ * 4 * 200 <= a.len()
+}
+
+/// Copies a rectangle of the desktop as a JPEG. Our own panel is excluded by Windows.
+pub fn capture(r: RECT) -> Result<Vec<u8>> {
+    let v = View::new(r);
+    let px = grab_as(r, v.shown_w, v.shown_h, true)?;
+    let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let mut out = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode(&rgb, v.shown_w as u32, v.shown_h as u32, image::ExtendedColorType::Rgb8)?;
+    Ok(out)
+}
+
+fn pid_of(w: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+    pid
+}
+pub fn is_ours(w: HWND) -> bool {
+    pid_of(w) == std::process::id()
+}
+pub fn window_at(p: POINT) -> HWND {
+    unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) }
+}
+pub fn foreground() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+pub fn activate(w: HWND) {
+    unsafe {
+        let _ = SetForegroundWindow(w);
+    }
+}
+/// Windows only lets a program that just sent input bring a window to the front. This key does nothing.
+pub fn may_activate() {
+    const UNUSED: u16 = 0xE8;
+    let _ = send(&[keyboard(UNUSED, 0, KEYBD_EVENT_FLAGS(0)), keyboard(UNUSED, 0, KEYEVENTF_KEYUP)]);
+}
+pub fn class(w: HWND) -> String {
+    let mut buf = [0u16; 200];
+    let n = unsafe { GetClassNameW(w, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+pub fn title(w: HWND) -> String {
+    let mut buf = [0u16; 300];
+    let n = unsafe { GetWindowTextW(w, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+pub fn process_name(w: HWND) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid_of(w)) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+        let file = path.rsplit('\\').next().unwrap_or("");
+        file.strip_suffix(".exe").unwrap_or(file).to_string()
+    }
+}
+
+pub fn dpi_aware() {
+    use windows::Win32::UI::HiDpi::*;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Removes the border and rounded frame Windows 11 draws around every window.
+pub fn no_frame() {
+    use windows::Win32::Graphics::Dwm::*;
+    unsafe extern "system" fn each(w: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            if is_ours(w) {
+                // The outline comes with the caption style, which the window has even without a title bar.
+                let style = GetWindowLongPtrW(w, GWL_STYLE);
+                let edges = (WS_CAPTION | WS_THICKFRAME).0 as isize;
+                if style & edges != 0 {
+                    SetWindowLongPtrW(w, GWL_STYLE, style & !edges | WS_POPUP.0 as isize);
+                    let same = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS;
+                    let _ = SetWindowPos(w, None, 0, 0, 0, 0, same);
+                    // The window library keeps one row at the top that nothing draws on, so cut it off.
+                    // Windows owns the region afterwards. It is larger than any screen, so resizing is fine.
+                    let below = windows::Win32::Graphics::Gdi::CreateRectRgn(0, 1, 20000, 20000);
+                    windows::Win32::Graphics::Gdi::SetWindowRgn(w, Some(below), true);
+                }
+                let (square, none) = (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
+                let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, 4);
+                let _ = DwmSetWindowAttribute(w, DWMWA_BORDER_COLOR, &none as *const _ as _, 4);
+            }
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(0));
+    }
+}
+
+/// Lets a developer photograph the panel with PARAGLIDE_SHOW. It is hidden at first, for a clean background.
+pub fn photo_time() -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    cfg!(debug_assertions) && std::env::var_os("PARAGLIDE_SHOW").is_some() && start.elapsed().as_millis() > 1600
+}
+
+/// Hides our panel from screenshots, so Claude never sees or reads its own controls.
+pub fn hide_from_capture() {
+    unsafe extern "system" fn each(w: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            if is_ours(w) && IsWindowVisible(w).as_bool() {
+                let _ = SetWindowDisplayAffinity(w, if photo_time() { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
+            }
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(0));
+    }
+}
+
+pub fn com() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn kind_of(e: &IUIAutomationElement) -> Kind {
+    #[allow(non_upper_case_globals)]
+    match unsafe { e.CurrentControlType() }.unwrap_or_default() {
+        UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId => Kind::Button,
+        UIA_HyperlinkControlTypeId => Kind::Link,
+        UIA_MenuItemControlTypeId => Kind::MenuItem,
+        UIA_CheckBoxControlTypeId | UIA_RadioButtonControlTypeId => Kind::CheckBox,
+        UIA_EditControlTypeId => Kind::Edit,
+        UIA_ComboBoxControlTypeId => Kind::ComboBox,
+        UIA_DocumentControlTypeId => Kind::Document,
+        UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId | UIA_DataItemControlTypeId => Kind::ListItem,
+        UIA_TabItemControlTypeId => Kind::Tab,
+        UIA_TextControlTypeId => Kind::Text,
+        _ => Kind::Other,
+    }
+}
+
+fn describe(e: IUIAutomationElement, uia: &IUIAutomation, w: HWND) -> Control {
+    unsafe {
+        let mut best = e.clone();
+        // A click on a button's text or icon is a click on the button.
+        if matches!(kind_of(&e), Kind::Text | Kind::Other)
+            && let Ok(walk) = uia.ControlViewWalker()
+        {
+            let mut cur = e;
+            for _ in 0..4 {
+                let Ok(up) = walk.GetParentElement(&cur) else { break };
+                match kind_of(&up) {
+                    Kind::Text | Kind::Other => cur = up,
+                    Kind::Document => break,
+                    _ => {
+                        best = up;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut name = best.CurrentName().map(|s| String::from_utf16_lossy(&s)).unwrap_or_default();
+        if name.trim().is_empty() {
+            name = best.CurrentHelpText().map(|s| String::from_utf16_lossy(&s)).unwrap_or_default();
+        }
+        Control {
+            name,
+            kind: kind_of(&best),
+            window: title(w),
+            process: process_name(w),
+            password: best.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false),
+        }
+    }
+}
+
+pub fn automation() -> windows::core::Result<IUIAutomation> {
+    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+}
+fn unknown(w: HWND) -> Control {
+    Control { window: title(w), process: process_name(w), ..Default::default() }
+}
+pub fn control_at(p: POINT) -> Control {
+    let w = window_at(p);
+    let found = automation().and_then(|u| unsafe { u.ElementFromPoint(p) }.map(|e| describe(e, &u, w)));
+    found.unwrap_or_else(|_| unknown(w))
+}
+/// The focused control as it is, with no climbing, so a text box stays a text box.
+pub fn focused() -> Control {
+    let w = foreground();
+    let found = automation().and_then(|u| unsafe { u.GetFocusedElement() }.map(|e| describe(e, &u, w)));
+    found.unwrap_or_else(|_| unknown(w))
+}
+
+pub fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+
+pub fn move_to(p: POINT) -> Result<()> {
+    unsafe { SetCursorPos(p.x, p.y) }.context("could not move the mouse")?;
+    sleep(Duration::from_millis(25));
+    Ok(())
+}
+
+fn send(inputs: &[INPUT]) -> Result<()> {
+    let n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    ensure!(n as usize == inputs.len(), "Windows blocked the input. The window may be running as administrator.");
+    Ok(())
+}
+fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
+    let mi = MOUSEINPUT { dwFlags: flags, mouseData: data as u32 as _, ..Default::default() };
+    INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }
+}
+fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, ..Default::default() };
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
+}
+
+pub fn click(p: POINT, button: &str, count: u32) -> Result<()> {
+    let (down, up) = match button {
+        "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        b => bail!("unknown mouse button {b}"),
+    };
+    move_to(p)?;
+    for _ in 0..count.clamp(1, 3) {
+        send(&[mouse(down, 0), mouse(up, 0)])?;
+        sleep(Duration::from_millis(40));
+    }
+    Ok(())
+}
+
+pub fn drag(a: POINT, b: POINT) -> Result<()> {
+    move_to(a)?;
+    send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+    let mut moved = Ok(());
+    for i in 1..=15 {
+        moved = move_to(POINT { x: a.x + (b.x - a.x) * i / 15, y: a.y + (b.y - a.y) * i / 15 });
+        if moved.is_err() {
+            break;
+        }
+    }
+    // Always let go of the button.
+    send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
+    moved
+}
+
+pub fn scroll(p: POINT, amount: i32) -> Result<()> {
+    move_to(p)?;
+    send(&[mouse(MOUSEEVENTF_WHEEL, -amount.clamp(-30, 30) * 120)])
+}
+
+/// Types text, giving up as soon as `stop` says so.
+pub fn type_text(text: &str, stop: impl Fn() -> bool) -> Result<()> {
+    for ch in text.replace("\r\n", "\n").chars() {
+        ensure!(!stop(), "stopped by the user");
+        match ch {
+            '\n' | '\r' => press(&[VK_RETURN.0])?,
+            '\t' => press(&[VK_TAB.0])?,
+            _ => {
+                let mut buf = [0u16; 2];
+                for u in ch.encode_utf16(&mut buf) {
+                    send(&[keyboard(0, *u, KEYEVENTF_UNICODE), keyboard(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)])?;
+                }
+            }
+        }
+        sleep(Duration::from_millis(4));
+    }
+    Ok(())
+}
+
+fn press(vks: &[u16]) -> Result<()> {
+    let flags = |vk: u16| {
+        // Arrows, Home/End, Page keys, Insert/Delete and the Windows key are "extended" keys.
+        if matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }
+    };
+    let mut seq: Vec<INPUT> = vks.iter().map(|&v| keyboard(v, 0, flags(v))).collect();
+    seq.extend(vks.iter().rev().map(|&v| keyboard(v, 0, flags(v) | KEYEVENTF_KEYUP)));
+    send(&seq)
+}
+
+pub fn parse_keys(combo: &str) -> Result<Vec<u16>> {
+    combo
+        .to_lowercase()
+        .replace(' ', "")
+        .split('+')
+        .map(|k| {
+            Ok(match k {
+                "ctrl" => VK_CONTROL.0,
+                "shift" => VK_SHIFT.0,
+                "alt" => VK_MENU.0,
+                "win" => VK_LWIN.0,
+                "enter" => VK_RETURN.0,
+                "tab" => VK_TAB.0,
+                "esc" => VK_ESCAPE.0,
+                "space" => VK_SPACE.0,
+                "backspace" => VK_BACK.0,
+                "delete" => VK_DELETE.0,
+                "insert" => VK_INSERT.0,
+                "home" => VK_HOME.0,
+                "end" => VK_END.0,
+                "pageup" => VK_PRIOR.0,
+                "pagedown" => VK_NEXT.0,
+                "up" => VK_UP.0,
+                "down" => VK_DOWN.0,
+                "left" => VK_LEFT.0,
+                "right" => VK_RIGHT.0,
+                _ if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase() as u16,
+                _ => match k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
+                    Some(n @ 1..=12) => VK_F1.0 + n - 1,
+                    _ => bail!("unknown key \"{k}\""),
+                },
+            })
+        })
+        .collect()
+}
+
+pub fn key(combo: &str) -> Result<()> {
+    press(&parse_keys(combo)?)
+}
+
+/// Shortcuts that work in every app: Ctrl+Alt+Space shows or hides, Ctrl+Alt+D switches voice and typing.
+pub fn hotkeys(pressed: impl Fn(bool) + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        let _ = RegisterHotKey(None, 1, mods, VK_SPACE.0 as u32);
+        let _ = RegisterHotKey(None, 2, mods, b'D' as u32);
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.message == WM_HOTKEY {
+                pressed(m.wParam.0 == 1);
+            }
+        }
+    });
+}
+
+/// True once per click by the user.
+pub fn mouse_clicked() -> bool {
+    [VK_LBUTTON, VK_RBUTTON].iter().fold(false, |any, k| unsafe { GetAsyncKeyState(k.0 as i32) } & 1 != 0 || any)
+}
+
+/// True once per press of Escape by the user.
+pub fn escape_pressed() -> bool {
+    unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) & 1 != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_points_on_a_scaled_second_monitor() {
+        let v = View::new(RECT { left: -1920, top: 0, right: 0, bottom: 1080 });
+        assert_eq!((v.shown_w, v.shown_h), (1280, 720));
+        let p = v.to_screen(640.0, 360.0).unwrap();
+        assert!((p.x + 960).abs() <= 1 && (p.y - 540).abs() <= 1);
+        assert!(v.to_screen(1280.0, 10.0).is_err());
+        assert!(v.to_screen(-1.0, 10.0).is_err());
+    }
+
+    #[test]
+    fn keys() {
+        assert_eq!(parse_keys("Ctrl+Shift+T").unwrap(), vec![0x11, 0x10, 0x54]);
+        assert_eq!(parse_keys("f12").unwrap(), vec![0x7B]);
+        assert!(parse_keys("ctrl+banana").is_err());
+        assert!(parse_keys("f13").is_err());
+    }
+
+    #[test]
+    fn notices_changes_but_not_a_clock() {
+        let a = vec![40u8; 160 * 90 * 4];
+        let mut clock = a.clone();
+        clock[..60 * 4].fill(200);
+        assert!(alike(&a, &a) && alike(&a, &clock));
+        let mut window = a.clone();
+        window[..2000 * 4].fill(200);
+        assert!(!alike(&a, &window) && !alike(&a, &a[4..]));
+    }
+
+    #[test]
+    #[ignore = "reads the real screen"]
+    fn screenshot_speed() {
+        dpi_aware();
+        let r = monitors()[0];
+        let v = View::new(r);
+        let time = |name: &str, f: &dyn Fn()| {
+            let mut all: Vec<_> = (0..15).map(|_| { let s = std::time::Instant::now(); f(); s.elapsed() }).collect();
+            all.sort();
+            println!("{name}: middle {:?}, slowest {:?}", all[7], all[14]);
+        };
+        println!("{r:?} shown {}x{}", v.shown_w, v.shown_h);
+        time("old way", &|| {
+            let px = grab(r).unwrap();
+            let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+            let img = image::RgbImage::from_raw((r.right - r.left) as u32, (r.bottom - r.top) as u32, rgb).unwrap();
+            let img = image::imageops::resize(&img, v.shown_w as u32, v.shown_h as u32, image::imageops::FilterType::Triangle);
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut vec![], 80).encode_image(&img).unwrap();
+        });
+        time("new way", &|| { capture(r).unwrap(); });
+        time("copy only, full size", &|| { grab(r).unwrap(); });
+        time("copy only, shrunk", &|| { grab_as(r, v.shown_w, v.shown_h, true).unwrap(); });
+        time("glance", &|| { glance(r).unwrap(); });
+        std::fs::write(std::env::temp_dir().join("paraglide-shot.jpg"), capture(r).unwrap()).unwrap();
+    }
+}

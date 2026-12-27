@@ -1,0 +1,184 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod agent;
+mod blur;
+mod chat;
+mod glass;
+mod link;
+mod motion;
+mod pointer;
+mod risk;
+mod screen;
+mod shared;
+mod sound;
+mod tools;
+mod ui;
+mod voice;
+mod whisper;
+
+use eframe::egui;
+use shared::{App, Who};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|a| a == "--bridge") {
+        return link::bridge();
+    }
+    // A copy that only shows sample content leaves the real one alone.
+    let sample = cfg!(debug_assertions) && std::env::var("PARAGLIDE_SHOW").is_ok_and(|v| v != "1");
+    if !sample && !link::only_one() {
+        return Ok(());
+    }
+    if !sample {
+        // The app used to be called Freefall. Keep its settings and voice files.
+        let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+        for (old, new) in [(".freefall.json", ".paraglide.json"), (".freefall-voice", ".paraglide-voice")] {
+            if home.join(old).exists() && !home.join(new).exists() {
+                let _ = std::fs::rename(home.join(old), home.join(new));
+            }
+        }
+    }
+    screen::dpi_aware();
+    let app = App::default();
+    app.lock().status = "Ready".into();
+    let token: String = (0..4).map(|_| format!("{:016x}", RandomState::new().build_hasher().finish())).collect();
+    let port = tools::serve(app.clone(), token.clone())?;
+    if !sample {
+        link::announce(port, &token);
+    }
+    pointer::start();
+    watch_user(app.clone());
+    if !sample {
+        watch_sign_in(app.clone());
+    }
+    let a = app.clone();
+    screen::hotkeys(move |window| {
+        let mut s = a.lock();
+        if window { s.toggle_window = true } else { s.toggle_voice = true }
+        drop(s);
+        a.repaint();
+    });
+    #[cfg(debug_assertions)]
+    demo(app.clone());
+    let options = eframe::NativeOptions {
+        // This renderer supports see-through windows on Windows.
+        renderer: eframe::Renderer::Glow,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([170.0, 120.0])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_has_shadow(false)
+            .with_resizable(false)
+            .with_always_on_top(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Paraglide",
+        options,
+        Box::new(move |cc| {
+            // Before the window first shows, so no trace of the frame is left.
+            screen::no_frame();
+            let _ = app.ctx.set(cc.egui_ctx.clone());
+            Ok(Box::new(ui::Panel::new(&cc.egui_ctx, app, port, token)))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// PARAGLIDE_SHOW=ask or =caption fills in sample content, to check how it looks. Debug builds only.
+#[cfg(debug_assertions)]
+fn demo(app: App) {
+    match std::env::var("PARAGLIDE_SHOW").as_deref() {
+        Ok("caption") => {
+            app.log(Who::Claude, "Yes, I can hear you");
+            app.lock().busy = true;
+            app.status("Working");
+        }
+        Ok("level") => {
+            std::thread::spawn(move || {
+                app.lock().listening = true;
+                for i in 0.. {
+                    app.lock().level = (i % 40) as f32 / 39.0;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        }
+        // Goes through everything that moves.
+        Ok("motion") => {
+            std::thread::spawn(move || {
+                loop {
+                    app.log(Who::Claude, "Yes, I can hear you");
+                    std::thread::sleep(Duration::from_millis(1200));
+                    app.lock().toggle_voice = false;
+                    let a = app.clone();
+                    let t = std::thread::spawn(move || a.ask("Click \"Send\" in chrome, \"Inbox - Mail\"", "the control is labelled \"Send\""));
+                    std::thread::sleep(Duration::from_millis(1200));
+                    app.answer(false);
+                    let _ = t.join();
+                }
+            });
+        }
+        Ok("ask") => {
+            std::thread::spawn(move || app.ask("Click \"Send\" in chrome, \"Inbox - Mail\"", "the control is labelled \"Send\""));
+        }
+        _ => {}
+    }
+}
+
+/// Watches for Escape pressed twice, and remembers which app the user was in.
+fn watch_user(app: App) {
+    std::thread::spawn(move || {
+        let mut last: Option<Instant> = None;
+        for tick in 0u64.. {
+            std::thread::sleep(Duration::from_millis(30));
+            if screen::escape_pressed() && !app.injecting.load(Ordering::SeqCst) {
+                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) && (app.app_active() || app.lock().busy) {
+                    app.halt();
+                    last = None;
+                } else {
+                    last = Some(Instant::now());
+                }
+            }
+            let w = screen::foreground();
+            if screen::mouse_clicked() && !app.injecting.load(Ordering::SeqCst) && !screen::is_ours(screen::window_at(screen::cursor())) {
+                app.user_clicked.store(true, Ordering::SeqCst);
+            }
+            if !w.is_invalid() && !screen::is_ours(w) {
+                app.last_window.store(w.0 as isize, Ordering::SeqCst);
+            }
+            if tick % 10 == 0 {
+                screen::hide_from_capture();
+                screen::no_frame();
+            }
+        }
+    });
+}
+
+/// Checks the Claude sign-in at the start, and keeps checking until there is one.
+fn watch_sign_in(app: App) {
+    std::thread::spawn(move || {
+        let mut waiting = false;
+        loop {
+            match agent::signed_in() {
+                Some(true) => {
+                    if waiting {
+                        app.log(Who::Claude, "Connected. What should I do?");
+                    }
+                    app.lock().need_login = false;
+                    app.repaint();
+                    return;
+                }
+                Some(false) => app.lock().need_login = true,
+                None => {
+                    app.log(Who::Note, "Claude Code is not installed. Get it from claude.com/claude-code, then open Paraglide again.");
+                    return;
+                }
+            }
+            waiting = true;
+            app.repaint();
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    });
+}

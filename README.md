@@ -1,0 +1,84 @@
+# Paraglide
+
+A Skydive-style assistant for Windows, written in Rust and run by Claude. A small blob floats at the top of the screen. Type or talk to it, and it moves the mouse and types for you. It stops and asks before anything risky.
+
+## Start
+
+1. Open `Paraglide.exe`.
+2. Press **Start**. The Claude app opens with a message filled in. Press Enter there once.
+3. Type or talk in Paraglide. Your messages go to that chat, and the replies show in Paraglide.
+
+The first time Claude uses the screen, Paraglide asks whether the Claude app may do that.
+
+You can also type "use Paraglide" in any chat in the Claude app that has the Paraglide tools.
+
+## Two ways to talk
+
+Pick one under **...** > **Talk to**.
+
+| | Claude app (default) | Own sign-in |
+|---|---|---|
+| Sign-in | None | Press Connect once |
+| Your messages go to | The chat that is open in the Claude app | A separate Claude run by Paraglide |
+| Keep open | The Claude app | Only Paraglide |
+| Model | Picked in the Claude app | Picked in Paraglide |
+
+Both use your Claude plan's normal limits, never an API key. In Claude app mode, just type or talk. Paraglide writes your message in the chat that is open, sends it, and goes back to the app you were in. Open another chat and your next message goes there. It does not send if that chat has an unfinished message. Each chat asks once before it may use the computer. After a message, the chat listens for the next one, which uses a little of the plan, so it stops after about ten quiet minutes. Your next message wakes it.
+
+The Claude app finds Paraglide through the `paraglide` entry under `mcpServers` in its `claude_desktop_config.json`. Restart the Claude app after changing it or updating Paraglide. If you move `Paraglide.exe`, change the path there. To undo it, remove the entry.
+
+## Controls
+
+**Voice:** Whisper recognizes speech on this computer, so your voice is not sent anywhere for that. The recognized text goes to Claude. It is in `%USERPROFILE%\.paraglide-voice` (`base.en.bin` is the fast model; without it, the more accurate `small.en.bin` is used) and is English only. Delete that folder to remove it; Paraglide then falls back to Windows dictation. While the mic is on, the icon grows with the sound, and a pause ends your sentence.
+
+**Sound:** **...** > **Sound** picks the microphone and the speaker. The bar shows how loud the microphone is. Paraglide listens to the default microphone, so picking one changes it in Windows too. The speaker is only for Paraglide's voice.
+
+**Effort:** hold the icon for a moment and it turns into a slider, from Low to Max. Slide, then let go. Higher effort thinks longer and uses more of your plan. It applies from your next message. In Claude app mode, Paraglide passes your choice to the chat, which sets it if it can.
+
+| Do this | To |
+|---|---|
+| Click the blob | Open or close the text box |
+| Drag the blob | Move it to the left, middle or right |
+| Square button, or Esc twice | Stop at once |
+| Ctrl+Alt+Space | Show or hide |
+| Ctrl+Alt+D | Switch between voice and typing |
+| Click anywhere yourself | Interrupt. It looks again before going on |
+| ... button | Speed, Claude model, caption colours and other settings |
+
+Claude has its own coral pointer, so your mouse stays where you left it. Windows has only one real mouse, so Claude borrows it for a split second to click, and never while you are moving it. Hovering and dragging hold it for longer.
+
+## When it asks
+
+It waits for **Approve** or **Dismiss** (or say "approve" or "no"). It never goes ahead by itself.
+
+- Buttons with words such as send, buy, delete, install, accept or sign in.
+- Enter, unless you are in a search box, an address bar or a text editor.
+- Shortcuts that are not on a list of harmless ones.
+- Anything typed into a command line, links that carry extra data, and files dropped in a folder.
+- Anything Claude itself flags as risky.
+
+It never types into password boxes. These checks are in the app, so Claude cannot skip them. They match English words, so a risky button with an unusual or non-English label can be missed unless Claude flags it. Turn on **Ask always** to approve every step.
+
+Untick **Stop if risky** under **...** to switch these questions off. Claude can then send, buy, install and delete without you pressing Approve. It still never types passwords, and a new chat still asks once before it may use the computer. Only you can change this setting.
+
+## Voice
+
+For good accuracy, turn on **Settings > Privacy & security > Speech > Online speech recognition** in Windows. Your speech then goes to Microsoft to be recognised. With it off, an older offline recognizer is used. It mishears more, so your words go in the text box for you to check.
+
+## Good to know
+
+- While it works, screenshots of your screen go to Claude. Close anything private first.
+- It takes a new screenshot after each group of steps. It does not watch live video as Skydive does, so it is slower.
+- It cannot control apps that run as administrator.
+- It is for your own use. Anthropic does not allow offering Claude plan sign-in to other people through your own app.
+
+## Build
+
+`cargo build --release`, then run `target/release/paraglide.exe`. The rules for asking are in `src/risk.rs`.
+
+## Voice files
+
+Voice recognition is in `src/whisper.rs`. The program and voice model it uses are too big to keep here. Put them in `%USERPROFILE%\.paraglide-voice`:
+
+1. Unpack `whisper-bin-x64.zip` from the [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases) into a folder named `program`, so that `program\Release\whisper-server.exe` exists.
+2. Save [`ggml-base.en-q5_1.bin`](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin) as `base.en.bin`.

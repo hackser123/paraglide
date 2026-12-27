@@ -1,0 +1,939 @@
+//! The two tools Claude gets, served over MCP. Every action passes the risk check here.
+
+use crate::pointer;
+use crate::risk::{self, Control, Verdict, clip};
+use crate::screen::{self, View};
+use crate::shared::{App, Who};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+
+#[derive(Default)]
+struct Hands {
+    view: Option<View>,
+    monitor: usize,
+}
+
+/// Starts the tool server on this computer only. Returns its port.
+pub fn serve(app: App, token: String) -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let hands = Arc::new(Mutex::new(Hands::default()));
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let (app, token, hands) = (app.clone(), token.clone(), hands.clone());
+            std::thread::spawn(move || {
+                let _ = connection(s, app, &token, hands);
+            });
+        }
+    });
+    Ok(port)
+}
+
+fn connection(s: TcpStream, app: App, token: &str, hands: Arc<Mutex<Hands>>) -> Result<()> {
+    let mut lines = BufReader::new(s.try_clone()?).lines();
+    // Other programs on this computer can reach the port, so the first line must be the secret.
+    let first = lines.next().context("closed")??;
+    let from_app = first == format!("{token} app");
+    ensure!(first == token || from_app, "wrong token");
+    let conn = Arc::new(Conn { from_app, era: AtomicU64::new(app.era.load(Ordering::SeqCst)), welcome: AtomicBool::new(!from_app), running: Mutex::default(), talks: Mutex::default(), quiet: AtomicU32::new(0) });
+    let out = Arc::new(Mutex::new(s));
+    for line in lines {
+        let Ok(line) = line else { break };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let is_talk = msg["method"] == "tools/call" && msg["params"]["name"] == "talk";
+        if msg["method"] == "notifications/cancelled" && forget_talk(&conn, &msg["params"]["requestId"]) {
+            continue;
+        }
+        if msg["method"] == "notifications/cancelled" && conn.running.lock().unwrap().contains(&msg["params"]["requestId"]) {
+            // Claude has given up on this call, so it must not go on, or be approved later.
+            abandon(&app, &conn);
+        }
+        if msg["method"] == "paraglide/show" {
+            app.lock().show = true;
+            app.repaint();
+        }
+        let Some(id) = msg.get("id").cloned() else { continue };
+        if is_talk {
+            conn.talks.lock().unwrap().push(id.clone());
+        }
+        conn.running.lock().unwrap().push(id.clone());
+        let (app, hands, out, conn) = (app.clone(), hands.clone(), out.clone(), conn.clone());
+        // On its own thread, so a question waiting for the user does not block pings.
+        std::thread::spawn(move || {
+            let result = respond(&app, &hands, &conn, &msg);
+            conn.running.lock().unwrap().retain(|r| *r != id);
+            conn.talks.lock().unwrap().retain(|r| *r != id);
+            let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = o.write_all(format!("{}\n", envelope(id, result)).as_bytes());
+        });
+    }
+    // Waiting for a message is harmless, so that just ends.
+    let talks = conn.talks.lock().unwrap().clone();
+    for id in talks {
+        forget_talk(&conn, &id);
+    }
+    // Whoever asked is gone, so nothing they started may go on.
+    if !conn.running.lock().unwrap().is_empty() && app.era.load(Ordering::SeqCst) == conn.era.load(Ordering::SeqCst) {
+        abandon(&app, &conn);
+    }
+    Ok(())
+}
+
+/// Ends a wait for a message. True if that is what `id` was.
+fn forget_talk(conn: &Conn, id: &Value) -> bool {
+    let known = conn.talks.lock().unwrap().contains(id);
+    if known {
+        conn.running.lock().unwrap().retain(|r| r != id);
+    }
+    known
+}
+
+/// Stops what this program started, but never a task the user gave Paraglide itself.
+fn abandon(app: &App, conn: &Conn) {
+    if !(conn.from_app && app.lock().busy) {
+        app.halt();
+    }
+}
+
+/// One program using the tools: our own Claude Code, or the Claude app.
+struct Conn {
+    from_app: bool,
+    era: AtomicU64,
+    /// Whether the user said the Claude app may use the computer.
+    welcome: AtomicBool,
+    running: Mutex<Vec<Value>>,
+    /// The running calls that only wait for a message.
+    talks: Mutex<Vec<Value>>,
+    /// How many waits in a row ended with no message.
+    quiet: AtomicU32,
+}
+
+/// Decides whether a program may act at all. The Claude app needs a yes first, and again after Stop.
+fn admit(app: &App, conn: &Conn) -> Result<()> {
+    let current = || conn.era.load(Ordering::SeqCst) == app.era.load(Ordering::SeqCst);
+    if !conn.from_app {
+        ensure!(!app.stopped() && current(), "The user pressed Stop.");
+        return Ok(());
+    }
+    ensure!(!app.lock().busy, "Paraglide is busy with a task the user gave it directly. Try again when it is done.");
+    if !conn.welcome.load(Ordering::SeqCst) || app.stopped() || !current() {
+        // `resume` waits for the running call, which is us, so clear the stop directly.
+        app.stop.store(false, Ordering::SeqCst);
+        let era = app.era.load(Ordering::SeqCst);
+        let yes = app.ask("Let the Claude app see your screen and use the mouse and keyboard?", "it is starting, or you pressed Stop. Risky steps still ask");
+        conn.welcome.store(yes, Ordering::SeqCst);
+        ensure!(yes, "The user did not allow the Claude app to use the computer. Do not try again unless they ask.");
+        conn.era.store(era, Ordering::SeqCst);
+    }
+    app.lock().app_used = Some(Instant::now());
+    Ok(())
+}
+
+pub fn envelope(id: Value, result: Option<Value>) -> Value {
+    match result {
+        Some(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        None => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "unknown method"}}),
+    }
+}
+
+/// The answers that need no screen, so the Claude app can list the tools without opening Paraglide.
+pub fn basics(msg: &Value) -> Option<Value> {
+    Some(match msg["method"].as_str()? {
+        "initialize" => json!({
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "paraglide", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": format!("{}\n\n{}", crate::agent::RULES, crate::agent::TALKING)
+        }),
+        "ping" => json!({}),
+        "tools/list" => {
+            let mut tools = tool_list();
+            tools.as_array_mut()?.push(talk_tool());
+            json!({"tools": tools})
+        }
+        _ => return None,
+    })
+}
+
+pub fn failure(why: String) -> Value {
+    json!({"content": [{"type": "text", "text": why}], "isError": true})
+}
+
+fn respond(app: &App, hands: &Mutex<Hands>, conn: &Conn, msg: &Value) -> Option<Value> {
+    if msg["method"] != "tools/call" {
+        // Paraglide's own Claude already gets messages directly, so it has no talk tool.
+        return if msg["method"] == "tools/list" && !conn.from_app { Some(json!({"tools": tool_list()})) } else { basics(msg) };
+    }
+    if msg["params"]["name"] == "talk" && conn.from_app {
+        return Some(json!({"content": [text(talk(app, conn, msg, TALK_WAIT))]}));
+    }
+    screen::com();
+    // One action at a time, even if Claude asks for several at once.
+    let mut h = hands.lock().unwrap_or_else(|e| e.into_inner());
+    let _acting = app.acting.lock().unwrap_or_else(|e| e.into_inner());
+    let args = &msg["params"]["arguments"];
+    let result = admit(app, conn).and_then(|_| match msg["params"]["name"].as_str() {
+        Some("look") => look(&mut h, args),
+        Some("act") => act(app, &mut h, args),
+        _ => Err(anyhow!("unknown tool")),
+    });
+    let mut added = vec![];
+    if conn.from_app && !app.stopped() {
+        let mut s = app.lock();
+        s.app_used = Some(Instant::now());
+        if s.app_turn {
+            s.status = "Thinking".into();
+            added = std::mem::take(&mut s.inbox);
+        }
+    }
+    let mut out = match result {
+        Ok(content) => json!({"content": content}),
+        Err(e) => failure(format!("{e:#}")),
+    };
+    // Something the user added while Claude was working.
+    if !added.is_empty() && let Some(c) = out["content"].as_array_mut() {
+        c.push(text(format!("The user added in Paraglide:\n{}", added.join("\n"))));
+    }
+    Some(out)
+}
+
+/// Short of the two minutes after which Claude moves a tool call to the background.
+const TALK_WAIT: Duration = Duration::from_secs(100);
+/// After this many waits with no message, about ten minutes, stop using up the plan.
+const QUIET: u32 = 6;
+
+fn talk_tool() -> Value {
+    json!({
+        "name": "talk",
+        "description": "Show and read out your reply in Paraglide, then wait for the next message the user types or speaks there. Call it again after every message, and whenever it says nothing came yet.",
+        "inputSchema": {"type": "object", "properties": {
+            "say": {"type": "string", "description": "Your reply, in one or two short, plain sentences. Leave out when there is nothing to say."}
+        }}
+    })
+}
+
+/// Waits for a message from Paraglide's text box or microphone. Runs without the locks, so it blocks nothing.
+fn talk(app: &App, conn: &Conn, msg: &Value, wait: Duration) -> String {
+    if let Some(say) = msg["params"]["arguments"]["say"].as_str().filter(|s| !s.trim().is_empty()) {
+        app.log(Who::Claude, say.trim());
+    }
+    // Remember which chat this is, so messages follow the user to another one.
+    let by = conn as *const Conn as usize;
+    let (posted, known) = {
+        let mut s = app.lock();
+        (s.posted.take(), s.linked.is_some() && s.linked_by == by)
+    };
+    if posted.is_some() || !known {
+        let chat = posted.or_else(|| if cfg!(test) { None } else { crate::chat::address() });
+        let mut s = app.lock();
+        s.linked = chat;
+        s.linked_by = by;
+    }
+    let me = {
+        let mut s = app.lock();
+        s.via_app = true;
+        s.app_turn = false;
+        s.app_used = None;
+        s.listeners += 1;
+        s.listener = Some(s.listeners);
+        s.listeners
+    };
+    app.repaint();
+    let start = Instant::now();
+    loop {
+        // If Claude has given up on this call, leave the message for the next one.
+        if !conn.running.lock().unwrap().contains(&msg["id"]) {
+            let mut s = app.lock();
+            if s.listener == Some(me) {
+                s.listener = None;
+            }
+            return String::new();
+        }
+        {
+            let mut s = app.lock();
+            if s.listener != Some(me) {
+                return "Another Claude chat is listening to Paraglide now, or the user switched this off. Stop calling talk.".into();
+            }
+            if !s.inbox.is_empty() {
+                let said = std::mem::take(&mut s.inbox).join("\n");
+                s.listener = None;
+                s.app_turn = true;
+                s.app_used = Some(Instant::now());
+                drop(s);
+                conn.quiet.store(0, Ordering::SeqCst);
+                // A new message from the user means they want to go on after a Stop.
+                app.resume();
+                conn.era.store(app.era.load(Ordering::SeqCst), Ordering::SeqCst);
+                app.status("Thinking");
+                let note = app.lock().new_effort.take().map(|e| format!(
+                    "\n\n(The user also set the effort slider in Paraglide to {e}. If you have a tool that sets this session's effort, set it to {e} before the task. Otherwise put about that much thought into your work.)"
+                ));
+                return format!("The user said in Paraglide:\n{said}{}", note.unwrap_or_default());
+            }
+        }
+        if start.elapsed() > wait {
+            app.lock().listener = None;
+            if conn.quiet.fetch_add(1, Ordering::SeqCst) + 1 >= QUIET {
+                conn.quiet.store(0, Ordering::SeqCst);
+                app.log(Who::Note, "The Claude app stopped waiting. Type or talk to go on.");
+                return "No message for ten minutes. Stop calling talk. The user will ask again.".into();
+            }
+            // Keep showing "ready" during the short gap before the next call.
+            app.lock().gap = Some(Instant::now());
+            return "Nothing yet. Call talk again, with no say.".into();
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn tool_list() -> Value {
+    json!([
+        {
+            "name": "look",
+            "description": "Take a screenshot. Coordinates for `act` are pixels in the latest full screenshot. Pass `region` to zoom in on small text; act coordinates still refer to the full screenshot.",
+            "inputSchema": {"type": "object", "properties": {
+                "monitor": {"type": "integer", "description": "0 is the main monitor"},
+                "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "left, top, right, bottom in the full screenshot"}
+            }}
+        },
+        {
+            "name": "act",
+            "description": "Do one or more steps in order, then return a new screenshot. Group steps whose outcome you can predict. Steps stop at the first failure. Risky steps pause until the user answers.",
+            "inputSchema": {"type": "object", "required": ["steps"], "properties": {"steps": {
+                "type": "array", "minItems": 1, "maxItems": 20,
+                "items": {"type": "object", "required": ["do", "risky"], "properties": {
+                    "do": {"type": "string", "description": "move hovers, for menus that open on hover", "enum": ["click", "move", "drag", "scroll", "type", "key", "open_url", "wait"]},
+                    "x": {"type": "number"}, "y": {"type": "number"},
+                    "to_x": {"type": "number", "description": "drag: end point"}, "to_y": {"type": "number"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                    "clicks": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "target": {"type": "string", "description": "click and drag: what is at that point, for example 'Send button'"},
+                    "amount": {"type": "integer", "description": "scroll: wheel notches, positive is down"},
+                    "text": {"type": "string", "description": "type: the text. A newline presses Enter."},
+                    "keys": {"type": "string", "description": "key: for example 'ctrl+l', 'enter', 'win', 'pagedown'"},
+                    "url": {"type": "string", "description": "open_url: an http or https link for the default browser"},
+                    "ms": {"type": "integer", "description": "wait: up to 10000"},
+                    "risky": {"type": "boolean", "description": "true if this step sends, buys, deletes, installs, agrees to, or changes something that is hard to undo"},
+                    "why": {"type": "string", "description": "when risky: what will happen, in plain words for the user"}
+                }}
+            }}}
+        }
+    ])
+}
+
+fn picture(r: RECT) -> Result<Value> {
+    let data = base64::engine::general_purpose::STANDARD.encode(screen::capture(r)?);
+    Ok(json!({"type": "image", "data": data, "mimeType": "image/jpeg"}))
+}
+fn text(t: impl Into<String>) -> Value {
+    json!({"type": "text", "text": t.into()})
+}
+
+fn look(h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
+    screen::hide_from_capture();
+    let all = screen::monitors();
+    if let (Some(v), Some(r)) = (h.view, args["region"].as_array()) {
+        let n: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
+        ensure!(n.len() == 4, "region needs four numbers");
+        let a = v.to_screen(n[0].max(0.0), n[1].max(0.0))?;
+        let b = v.to_screen(n[2].min(v.shown_w as f64 - 1.0), n[3].min(v.shown_h as f64 - 1.0))?;
+        ensure!(b.x > a.x && b.y > a.y, "region is empty");
+        return Ok(vec![text("Zoomed in"), picture(RECT { left: a.x, top: a.y, right: b.x, bottom: b.y })?]);
+    }
+    if let Some(m) = args["monitor"].as_u64() {
+        h.monitor = m as usize;
+    }
+    let r = *all.get(h.monitor).with_context(|| format!("there are only {} monitors", all.len()))?;
+    let v = View::new(r);
+    h.view = Some(v);
+    let front = screen::foreground();
+    let window = if screen::is_ours(front) { "(the user's control panel)".into() } else { screen::title(front) };
+    Ok(vec![
+        text(format!(
+            "Monitor {} of {}, {}x{}. Window in front: {window}",
+            h.monitor,
+            all.len(),
+            v.shown_w,
+            v.shown_h
+        )),
+        picture(r)?,
+    ])
+}
+
+fn act(app: &App, h: &mut Hands, args: &Value) -> Result<Vec<Value>> {
+    let steps = args["steps"].as_array().context("steps is missing")?;
+    ensure!(!steps.is_empty() && steps.len() <= 20, "give 1 to 20 steps");
+    let before = settled_view(h);
+    let mut done = vec![];
+    let mut failed = false;
+    for (i, s) in steps.iter().enumerate() {
+        match step(app, h, s) {
+            Ok(m) => done.push(format!("{}. {m}", i + 1)),
+            Err(e) => {
+                app.log(Who::Note, format!("Not done: {e:#}"));
+                done.push(format!("{}. NOT DONE: {e:#}. Later steps were skipped.", i + 1));
+                failed = true;
+                break;
+            }
+        }
+    }
+    if app.stopped() {
+        bail!("{}\nThe user pressed Stop.", done.join("\n"));
+    }
+    // After a wait, the screen has had its time.
+    if failed || steps.last().is_none_or(|s| s["do"] != "wait") {
+        settle(h, before);
+    }
+    let mut out = vec![text(done.join("\n"))];
+    match look(h, &json!({})) {
+        Ok(v) => out.extend(v),
+        Err(e) if failed => out.push(text(format!("No screenshot: {e:#}"))),
+        Err(e) => return Err(e),
+    }
+    Ok(out)
+}
+
+fn settled_view(h: &Hands) -> Option<Vec<u8>> {
+    screen::glance(*screen::monitors().get(h.monitor)?).ok()
+}
+
+/// Waits until the screen has changed and then stayed the same for a moment, but never longer than
+/// a third of a second. If nothing changes, the app may still be reacting, so that takes the full time.
+fn settle(h: &Hands, before: Option<Vec<u8>>) {
+    let start = Instant::now();
+    let (mut last, mut still) = (settled_view(h), Instant::now());
+    while start.elapsed() < Duration::from_millis(350) {
+        sleep(Duration::from_millis(15));
+        let now = settled_view(h);
+        let (Some(b), Some(l), Some(n)) = (&before, &last, &now) else { continue };
+        if !screen::alike(l, n) {
+            still = Instant::now();
+        } else if !screen::alike(b, n) && still.elapsed() > Duration::from_millis(100) {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// Lets the user go first: checks whether they clicked somewhere, and waits while they type to us.
+fn yield_to_user(app: &App) -> Result<()> {
+    ensure!(
+        !app.user_clicked.swap(false, Ordering::SeqCst),
+        "the user clicked somewhere, so the screen may have changed. Look at the new screenshot before going on"
+    );
+    while screen::is_ours(screen::foreground()) && !app.lock().draft.is_empty() {
+        ensure!(!app.stopped(), "stopped by the user");
+        app.status("Paused while you type");
+        sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// Puts the user's app back in front if our panel has the focus.
+fn refocus(app: &App) {
+    if screen::is_ours(screen::foreground()) {
+        let w = app.last_window.load(Ordering::SeqCst);
+        if w != 0 {
+            screen::activate(HWND(w as *mut _));
+            sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn permit(app: &App, verdict: Verdict, what: &str) -> Result<bool> {
+    let why = match verdict {
+        Verdict::Refuse(m) => bail!("{m}"),
+        Verdict::Ask(_) if app.lock().no_stops => {
+            app.log(Who::Action, format!("{what} (stops are off)"));
+            return Ok(false);
+        }
+        Verdict::Ask(why) => why,
+        Verdict::Go if app.lock().ask_everything => "you chose to approve every step".into(),
+        Verdict::Go => {
+            app.log(Who::Action, what);
+            return Ok(false);
+        }
+    };
+    ensure!(app.ask(what, &why), "the user did not allow this. Do not try another way to do it; ask them what they want");
+    app.log(Who::Action, format!("{what} (you allowed it)"));
+    Ok(true)
+}
+
+/// Makes sure our own panel is not under the point. Claude must never press its buttons.
+fn clear_of_panel(app: &App, p: POINT) -> Result<()> {
+    for _ in 0..15 {
+        if !screen::is_ours(screen::window_at(p)) {
+            return Ok(());
+        }
+        app.lock().move_away = Some((p.x, p.y));
+        app.repaint();
+        sleep(Duration::from_millis(100));
+    }
+    bail!("the control panel is covering that spot. Ask the user to move it")
+}
+
+/// Sends Claude's pointer to `p`, then does `f` with the real mouse and gives it back.
+fn hands_on(app: &App, p: POINT, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    pointer::glide(p);
+    pointer::borrow(
+        || app.stopped(),
+        || {
+            // The user may have clicked, or moved a window here, while we waited for the mouse.
+            clear_of_panel(app, p)?;
+            yield_to_user(app)?;
+            app.injecting.store(true, Ordering::SeqCst);
+            let r = f();
+            sleep(Duration::from_millis(60));
+            app.injecting.store(false, Ordering::SeqCst);
+            r
+        },
+    )
+}
+
+fn place(c: &Control) -> String {
+    let app = if c.process.is_empty() { "an unknown app" } else { &c.process };
+    format!("in {app}, \"{}\"", clip(&c.window, 60))
+}
+fn same(a: &Control, b: &Control) -> bool {
+    a.name == b.name && a.kind == b.kind && a.process == b.process
+}
+
+fn step(app: &App, h: &mut Hands, s: &Value) -> Result<String> {
+    ensure!(!app.stopped(), "stopped by the user");
+    yield_to_user(app)?;
+    app.status("Working");
+    let get = |k: &str| s[k].as_str().unwrap_or("");
+    let (risky, why) = (s["risky"].as_bool().unwrap_or(false), get("why"));
+    let view = h.view;
+    let point = |x: &str, y: &str| -> Result<POINT> {
+        let v = view.context("call look first")?;
+        v.to_screen(s[x].as_f64().context("x is missing")?, s[y].as_f64().context("y is missing")?)
+    };
+
+    let said = match get("do") {
+        "click" => {
+            let p = point("x", "y")?;
+            clear_of_panel(app, p)?;
+            let button = s["button"].as_str().unwrap_or("left");
+            let clicks = s["clicks"].as_u64().unwrap_or(1) as u32;
+            let c = screen::control_at(p);
+            let label = if c.name.trim().is_empty() { get("target") } else { &c.name };
+            let verb = match (button, clicks) {
+                ("right", _) => "Right-click",
+                (_, 2) => "Double-click",
+                _ => "Click",
+            };
+            let what = format!("{verb} \"{}\" {}", clip(label, 80), place(&c));
+            pointer::glide(p);
+            // A right click only opens a menu. The menu item is checked when it is clicked.
+            let verdict = if button == "right" && !risky { Verdict::Go } else { risk::click(&c, get("target"), risky, why) };
+            if permit(app, verdict, &what)? {
+                clear_of_panel(app, p)?;
+                ensure!(same(&screen::control_at(p), &c), "the screen changed while waiting, so the click was not made");
+            }
+            hands_on(app, p, || {
+                ensure!(same(&screen::control_at(p), &c), "the screen changed just before the click, so it was not made");
+                pointer::pressed(|| screen::click(p, button, clicks))
+            })?;
+            what
+        }
+        "move" => {
+            // Hovering needs the real mouse, so it stays there.
+            let p = point("x", "y")?;
+            clear_of_panel(app, p)?;
+            pointer::glide(p);
+            screen::move_to(p)?;
+            "Moved the mouse".into()
+        }
+        "drag" => {
+            let (a, b) = (point("x", "y")?, point("to_x", "to_y")?);
+            clear_of_panel(app, a)?;
+            clear_of_panel(app, b)?;
+            let (from, to) = (screen::control_at(a), screen::control_at(b));
+            let what = format!("Drag \"{}\" onto \"{}\" {}", clip(&from.name, 50), clip(&to.name, 50), place(&to));
+            let verdict = match risk::click(&to, get("target"), risky, why) {
+                // Dropping files in a folder window can move them.
+                Verdict::Go if to.process == "explorer" => Verdict::Ask("dropping here can move files".into()),
+                v => v,
+            };
+            if permit(app, verdict, &what)? {
+                clear_of_panel(app, a)?;
+                clear_of_panel(app, b)?;
+                let still = same(&screen::control_at(a), &from) && same(&screen::control_at(b), &to);
+                ensure!(still, "the screen changed while waiting, so nothing was dragged");
+            }
+            hands_on(app, a, || screen::drag(a, b))?;
+            pointer::glide(b);
+            what
+        }
+        "scroll" => {
+            let p = point("x", "y")?;
+            clear_of_panel(app, p)?;
+            let n = s["amount"].as_i64().unwrap_or(3) as i32;
+            hands_on(app, p, || screen::scroll(p, n))?;
+            format!("Scrolled {}", if n >= 0 { "down" } else { "up" })
+        }
+        kind @ ("type" | "key") => {
+            refocus(app);
+            ensure!(!screen::is_ours(screen::foreground()), "no other window has the focus. Click where the text should go");
+            let c = screen::focused();
+            let (what, verdict) = if kind == "type" {
+                let t = get("text");
+                let what = format!("Type \"{}\" {}", clip(t, 300), place(&c));
+                (what, risk::typing(&c, t, risky, why))
+            } else {
+                screen::parse_keys(get("keys"))?;
+                (format!("Press {} {}", get("keys"), place(&c)), risk::key(&c, get("keys"), risky, why))
+            };
+            if permit(app, verdict, &what)? {
+                refocus(app);
+                ensure!(same(&screen::focused(), &c), "the focus changed while waiting, so nothing was typed");
+            }
+            app.injecting.store(true, Ordering::SeqCst);
+            let start = screen::foreground();
+            let r = if kind == "type" {
+                // Also stop if another window takes the focus halfway through.
+                screen::type_text(get("text"), || app.stopped() || screen::foreground() != start)
+                    .context("typing stopped partway: you pressed Stop or another window came to the front")
+            } else {
+                screen::key(get("keys"))
+            };
+            sleep(Duration::from_millis(60));
+            app.injecting.store(false, Ordering::SeqCst);
+            r?;
+            what
+        }
+        "open_url" => {
+            let what = format!("Open {}", clip(get("url"), 200));
+            permit(app, risk::url(get("url"), risky, why), &what)?;
+            open(get("url"))?;
+            sleep(Duration::from_millis(1200));
+            what
+        }
+        "wait" => {
+            let end = Instant::now() + Duration::from_millis(s["ms"].as_u64().unwrap_or(1000).min(10_000));
+            while Instant::now() < end && !app.stopped() {
+                sleep(Duration::from_millis(50));
+            }
+            return Ok("Waited".into());
+        }
+        other => bail!("unknown step \"{other}\""),
+    };
+    sleep(Duration::from_millis(80));
+    Ok(said)
+}
+
+pub fn open(url: &str) -> Result<()> {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    use windows::core::{HSTRING, w};
+    let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+    ensure!(r.0 as usize > 32, "could not open the link");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(c: &mut BufReader<TcpStream>, name: &str, args: Value) -> (bool, String) {
+        let m = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        c.get_mut().write_all(format!("{m}\n").as_bytes()).unwrap();
+        let mut l = String::new();
+        c.read_line(&mut l).unwrap();
+        let v: Value = serde_json::from_str(&l).unwrap();
+        let r = &v["result"];
+        (r["isError"] == true, r["content"][0]["text"].as_str().unwrap_or("").to_string())
+    }
+    fn connect(port: u16, token: &str) -> BufReader<TcpStream> {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        writeln!(s, "{token}").unwrap();
+        BufReader::new(s)
+    }
+
+    #[test]
+    fn wrong_secret_is_cut_off_and_stop_is_final() {
+        let app = App::default();
+        let port = serve(app.clone(), "right".into()).unwrap();
+        let mut bad = connect(port, "wrong");
+        let _ = writeln!(bad.get_mut(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
+        assert_eq!(bad.read_line(&mut String::new()).unwrap_or(0), 0);
+
+        let mut c = connect(port, "right");
+        let wait = json!({"steps": [{"do": "bogus", "risky": false}]});
+        writeln!(c.get_mut(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).unwrap();
+        c.read_line(&mut String::new()).unwrap();
+        app.halt();
+        assert!(call(&mut c, "act", wait.clone()).1.contains("Stop"));
+        app.resume();
+        // A connection from before the stop stays refused.
+        assert!(call(&mut c, "act", wait).1.contains("Stop"));
+    }
+
+    #[test]
+    fn the_claude_app_must_be_let_in() {
+        let app = App::default();
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let mut c = connect(port, "k app");
+        let mut attempt = |answer: Option<bool>| {
+            let a = app.clone();
+            let t = std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed().as_millis() < 700 {
+                    if a.lock().pending.is_some() {
+                        if let Some(yes) = answer {
+                            a.answer(yes);
+                        } else {
+                            a.halt();
+                        }
+                        return true;
+                    }
+                    sleep(Duration::from_millis(5));
+                }
+                false
+            });
+            let r = call(&mut c, "nothing", json!({})).1;
+            (t.join().unwrap(), r)
+        };
+        assert!(attempt(Some(false)).1.contains("did not allow"));
+        assert_eq!(attempt(Some(true)), (true, "unknown tool".into()));
+        // Let in once, it is not asked again...
+        assert_eq!(attempt(Some(true)), (false, "unknown tool".into()));
+        // ...until the user presses Stop.
+        app.halt();
+        assert!(attempt(None).1.contains("did not allow"));
+        assert_eq!(attempt(Some(true)), (true, "unknown tool".into()));
+        // It cannot cut in on a task given in Paraglide itself.
+        app.lock().busy = true;
+        assert!(attempt(None).1.contains("busy"));
+    }
+
+    #[test]
+    fn a_question_dies_with_the_call_that_asked_it() {
+        for leave in [false, true] {
+            let app = App::default();
+            let port = serve(app.clone(), "k".into()).unwrap();
+            let mut c = connect(port, "k app");
+            let m = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "look", "arguments": {}}});
+            writeln!(c.get_mut(), "{m}").unwrap();
+            while app.lock().pending.is_none() {
+                sleep(Duration::from_millis(5));
+            }
+            if leave {
+                drop(c);
+            } else {
+                let m = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}});
+                writeln!(c.get_mut(), "{m}").unwrap();
+            }
+            let start = Instant::now();
+            while app.lock().pending.is_some() {
+                assert!(start.elapsed().as_secs() < 3, "the question stayed open");
+                sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn the_user_can_switch_the_stops_off() {
+        let app = App::default();
+        let refused = || permit(&app, Verdict::Refuse("password box".into()), "type").is_err();
+        app.lock().no_stops = true;
+        assert!(!permit(&app, Verdict::Ask("risky".into()), "click Send").unwrap());
+        // Passwords stay off limits.
+        assert!(refused());
+        // Switched on again, it waits for an answer.
+        app.lock().no_stops = false;
+        let a = app.clone();
+        let t = std::thread::spawn(move || permit(&a, Verdict::Ask("risky".into()), "click Send"));
+        until("question", || app.lock().pending.is_some());
+        app.answer(false);
+        assert!(t.join().unwrap().is_err());
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed().as_secs() < 4, "waited too long: {what}");
+            sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn messages_typed_here_reach_the_claude_app() {
+        let app = App::default();
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let mut c = connect(port, "k app");
+        // Typed before Claude listens: kept.
+        app.lock().inbox.push("open Notepad".into());
+        assert_eq!(call(&mut c, "talk", json!({})).1, "The user said in Paraglide:\nopen Notepad");
+        assert!(app.app_active() && app.lock().via_app);
+
+        // Added while Claude works: comes with the next result.
+        let a = app.clone();
+        let yes = std::thread::spawn(move || {
+            until("question", || a.lock().pending.is_some());
+            a.lock().inbox.push("no, WordPad".into());
+            a.answer(true);
+        });
+        let m = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "none", "arguments": {}}});
+        writeln!(c.get_mut(), "{m}").unwrap();
+        let mut l = String::new();
+        c.read_line(&mut l).unwrap();
+        yes.join().unwrap();
+        assert!(l.contains("The user added in Paraglide") && l.contains("no, WordPad"), "{l}");
+
+        // After Stop, a new message lets Claude go on without asking again.
+        app.halt();
+        let a = app.clone();
+        let t = std::thread::spawn(move || {
+            until("listening", || a.lock().listener.is_some());
+            assert!(!a.app_active());
+            a.lock().inbox.push("try again".into());
+        });
+        assert!(call(&mut c, "talk", json!({"say": "Stopped."})).1.contains("try again"));
+        t.join().unwrap();
+        assert!(app.lock().log.iter().any(|(w, t)| *w == Who::Claude && t == "Stopped."));
+        assert_eq!(call(&mut c, "none", json!({})).1, "unknown tool");
+
+        // A new effort level goes along once.
+        app.lock().new_effort = Some("high");
+        app.lock().inbox.push("one".into());
+        assert!(call(&mut c, "talk", json!({})).1.contains("slider in Paraglide to high"));
+        app.lock().inbox.push("two".into());
+        assert_eq!(call(&mut c, "talk", json!({})).1, "The user said in Paraglide:\ntwo");
+    }
+
+    #[test]
+    fn a_cancelled_wait_keeps_the_message_and_stops_nothing() {
+        let app = App::default();
+        let port = serve(app.clone(), "k".into()).unwrap();
+        let mut c = connect(port, "k app");
+        let m = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "talk", "arguments": {}}});
+        writeln!(c.get_mut(), "{m}").unwrap();
+        until("listening", || app.lock().listener.is_some());
+        let m = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}});
+        writeln!(c.get_mut(), "{m}").unwrap();
+        until("wait ended", || app.lock().listener.is_none());
+        app.lock().inbox.push("hello".into());
+        sleep(Duration::from_millis(150));
+        assert_eq!(app.lock().inbox.len(), 1);
+        assert!(!app.stopped());
+        // The newest chat to listen gets the message; an older one is told to stop.
+        app.lock().inbox.clear();
+        let mut d = connect(port, "k app");
+        let old = std::thread::spawn(move || call(&mut c, "talk", json!({})).1);
+        until("first", || app.lock().listeners == 2);
+        let new = std::thread::spawn(move || call(&mut d, "talk", json!({})).1);
+        until("second", || app.lock().listeners == 3);
+        app.lock().inbox.push("hi".into());
+        assert!(new.join().unwrap().contains("hi"));
+        // The first reply on this connection may be the cancelled call's.
+        let _ = old.join().unwrap();
+    }
+
+    #[test]
+    fn waiting_ends_by_itself() {
+        let app = App::default();
+        let id = json!(1);
+        let conn = Conn { from_app: true, era: AtomicU64::new(0), welcome: AtomicBool::new(true), running: Mutex::new(vec![id.clone()]), talks: Mutex::default(), quiet: AtomicU32::new(0) };
+        let msg = json!({"id": 1, "params": {"arguments": {}}});
+        for i in 1..=QUIET {
+            let r = talk(&app, &conn, &msg, Duration::from_millis(1));
+            assert_eq!(r.contains("Stop calling"), i == QUIET, "{i}: {r}");
+        }
+    }
+
+    /// Clicks for real in the test window whose title is "Freefall test". Moves the mouse.
+    /// The window's title lists what was pressed.
+    #[test]
+    #[ignore]
+    fn real_clicks_in_the_test_window() {
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, HWND_TOPMOST, SW_RESTORE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow};
+        use windows::core::w;
+        screen::dpi_aware();
+        screen::com();
+        pointer::start();
+        let app = App::default();
+        let port = serve(app.clone(), "t".into()).unwrap();
+        let mut c = connect(port, "t");
+        let win = unsafe { FindWindowW(None, w!("Freefall test")) }.expect("open the test window first");
+        app.last_window.store(win.0 as isize, Ordering::SeqCst);
+        unsafe {
+            let _ = ShowWindow(win, SW_RESTORE);
+            let flags = SWP_NOSIZE | SWP_SHOWWINDOW;
+            SetWindowPos(win, Some(HWND_TOPMOST), 700, 300, 0, 0, flags).unwrap();
+        }
+        sleep(Duration::from_millis(600));
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(win, &mut r) }.unwrap();
+        let all = screen::monitors();
+        let m = all.iter().position(|m| r.left >= m.left && r.left < m.right && r.top >= m.top && r.top < m.bottom).unwrap();
+        assert!(!call(&mut c, "look", json!({"monitor": m})).0);
+        let v = View::new(all[m]);
+        let at = |fx: f64, fy: f64| {
+            let (x, y) = (r.left as f64 + (r.right - r.left) as f64 * fx, r.top as f64 + (r.bottom - r.top) as f64 * fy);
+            let p = POINT { x: x as i32, y: y as i32 };
+            let top = screen::window_at(p);
+            assert_eq!(top, win, "covered at {p:?} by {:?}, window at {r:?}", screen::control_at(p));
+            ((x - v.left as f64) * v.shown_w as f64 / v.width as f64, (y - v.top as f64) * v.shown_h as f64 / v.height as f64)
+        };
+        let click = |p: (f64, f64)| json!({"do": "click", "x": p.0, "y": p.1, "target": "a button", "risky": false});
+        let (hello, send, text, pass) = (at(0.25, 0.30), at(0.75, 0.30), at(0.5, 0.55), at(0.5, 0.80));
+
+        // Harmless: runs without a question.
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(hello), click(text), {"do": "type", "text": "h\u{e9}llo", "risky": false}]}));
+        println!("{t}");
+        assert!(!t.contains("NOT DONE"), "{t}");
+        assert_eq!(screen::title(win), "Freefall test|hello|text=h\u{e9}llo");
+
+        // Risky: waits, although Claude said it was not risky.
+        for (yes, title) in [(false, "Freefall test|hello|text=h\u{e9}llo"), (true, "Freefall test|hello|text=h\u{e9}llo|SEND")] {
+            let a = app.clone();
+            let title_before = screen::title(win);
+            let t = std::thread::spawn(move || {
+                let start = Instant::now();
+                while a.lock().pending.is_none() {
+                    if start.elapsed().as_secs() > 6 {
+                        return ("no question was asked".into(), String::new());
+                    }
+                    sleep(Duration::from_millis(20));
+                }
+                sleep(Duration::from_millis(500));
+                let what = a.lock().pending.as_ref().unwrap().what.clone();
+                let title_waiting = screen::title(HWND(a.last_window.load(Ordering::SeqCst) as *mut _));
+                a.answer(yes);
+                (what, title_waiting)
+            });
+            let (_, out) = call(&mut c, "act", json!({"steps": [click(send)]}));
+            let (what, waiting) = t.join().unwrap();
+            println!("asked: {what} -> {out}");
+            assert!(what.contains("Send"));
+            assert_eq!(waiting, title_before, "nothing may happen before the answer");
+            assert_eq!(screen::title(win), title);
+        }
+
+        // Passwords are refused.
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(pass), {"do": "type", "text": "x", "risky": false}]}));
+        println!("{t}");
+        assert!(t.contains("password box"), "{t}");
+
+        // The user's mouse stays where it was, and a click by the user makes Claude look again.
+        let mine = POINT { x: r.left - 40, y: r.top + 20 };
+        screen::move_to(mine).unwrap();
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(hello)]}));
+        assert!(!t.contains("NOT DONE"), "{t}");
+        let now = screen::cursor();
+        println!("mouse was at {mine:?}, now {now:?}");
+        assert!((now.x - mine.x).abs() < 200 && (now.y - mine.y).abs() < 200, "the mouse was not given back");
+        app.user_clicked.store(true, Ordering::SeqCst);
+        let (_, t) = call(&mut c, "act", json!({"steps": [click(hello)]}));
+        assert!(t.contains("user clicked"), "{t}");
+    }
+}
